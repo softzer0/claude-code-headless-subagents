@@ -1,7 +1,6 @@
 {
-  "_comment": "Add the project's checks to allow, for example Bash(npm test:*), Bash(npx tsc:*), Bash(pytest:*), Bash(go test:*). Keys starting with _ are dropped.",
+  "_comment": "Add the project's checks to allow, for example Bash(npm test:*), Bash(npx tsc:*), Bash(pytest:*), Bash(go test:*). Keys starting with _ are dropped. The permission mode comes from permission_mode in the project config (auto by default), not from defaultMode here.",
   "permissions": {
-    "defaultMode": "dontAsk",
     "allow": [
       "Read", "Grep", "Glob",
       "Edit(./**)", "Write(./**)",
