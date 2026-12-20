@@ -169,6 +169,35 @@ With any auth type except `inherit`, the auth and routing variables that the run
 
 `cont` does not inherit the previous run's `--env`. Pass the variables again for each run that needs them.
 
+### Claude Code settings for subagents
+
+Every Claude Code setting that a normal session reads from an environment variable works for a subagent too. Set it in one of three places:
+
+- **For one run:** `--env KEY=VALUE`.
+- **For every run of a project:** the `env` block of `projects/<name>.settings.json`.
+- **For all your Claude Code sessions, subagents included:** the `env` block of your user `settings.json`.
+
+**Your own shell's variables don't carry over if they start with `CLAUDE_`, `CLAUDECODE` or `ANTHROPIC_`** (unless the project uses `auth: inherit`). When the orchestrator is itself a Claude Code session, those variables describe that session: its socket, its entry point, its model and its auth. Exporting one before running the script has no effect, so use one of the places above.
+
+Settings often useful for subagents:
+
+| Variable | What it does |
+|:--|:--|
+| `DISABLE_AUTO_COMPACT=1` | Turns off automatic compaction. The run stops at the context limit instead of summarising. |
+| `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=<1-100>` | Compacts at this percentage of the context window instead of the default. |
+| `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | Maximum output tokens per model response. |
+| `MAX_THINKING_TOKENS` | Thinking budget, for models that use one. |
+| `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS` | Default and maximum timeout of a Bash command, for example long test suites. |
+| `BASH_MAX_OUTPUT_LENGTH` | Characters of Bash output kept before truncation. Lower means smaller context growth. |
+| `MCP_TIMEOUT`, `MCP_TOOL_TIMEOUT` | MCP server start-up timeout and tool-call timeout. Raise `MCP_TOOL_TIMEOUT` above `--ask-timeout` when you use `--ask-parent`. |
+| `MAX_MCP_OUTPUT_TOKENS` | Maximum tokens of one MCP tool result. |
+| `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` | Stops the subagent from reading and writing auto-memory. |
+| `API_TIMEOUT_MS`, `CLAUDE_CODE_MAX_RETRIES` | Request timeout and retries, for slow gateways or networks. |
+| `HTTPS_PROXY`, `NO_PROXY` | Proxy for the child's requests. These pass through from your shell too. |
+| `DISABLE_TELEMETRY=1` | Turns off Claude Code's telemetry. |
+
+See the [Claude Code settings reference](https://code.claude.com/docs/en/settings) for the full list.
+
 ### Prompt cache TTL
 
 `--cache-ttl 5m|1h` (or `cache_ttl` in the project config; the flag wins) sets how long Claude Code's prompt cache of the child's conversation lives. It sets `CLAUDE_CODE_PROMPT_CACHE_TTL` (the main conversation's TTL in Claude Code, over its `promptCacheTtl` setting) and, for older versions, `ENABLE_PROMPT_CACHING_1H=1` with `FORCE_PROMPT_CACHING_5M=""` for `1h`, or `FORCE_PROMPT_CACHING_5M=1` with `ENABLE_PROMPT_CACHING_1H=""` for `5m`. Without it, Claude Code chooses: 1 hour on a Claude subscription within its usage limits, 5 minutes on an API key, Bedrock, Vertex or Foundry. A subscription in overage gets 5 minutes even with `1h`. `ENABLE_PROMPT_CACHING_1H=1` also gives the child's own subagents and helper requests the 1-hour TTL; set `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` with `--env` to choose otherwise for them.
