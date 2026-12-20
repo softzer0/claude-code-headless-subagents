@@ -6,7 +6,7 @@ r"""Headless Claude Code (`claude -p`) subagents for any orchestrating agent. Se
                      [--json-schema FILE|JSON] [--isolation worktree --repo PATH [--base REF] | --write-root PATH]
                      [--permission-mode auto|default|acceptEdits|plan|dontAsk|bypassPermissions]
                      [--ask-parent | --parent-tools] [--ask-timeout SECONDS] [--no-parent-hooks] [--keep-worktree]
-                     [--on-done COMMAND] [--background]
+                     [--on-done COMMAND] [--mcp-from DIR ...] [--no-mcp-from-repo] [--background]
   subagent.py cont   --project P --session S --prompt-file F [--background] [per-run overrides as for run]
   subagent.py status [--project P] [--session S]          subagent.py list [--project P]
   subagent.py wait   --project P --session S [--timeout SECONDS]      (exit 0 done, 1 error, 2 timeout, 3 pending)
@@ -27,8 +27,12 @@ that folder is writable too; with --isolation worktree or --write-root only in a
 --readonly only in an empty per-session folder. Every other read_dir is read-only.
 With --ask-parent the child gets a small MCP server (`subagent.py mcp`, internal) that sends permission prompts and the
 child's questions to sessions/P/S.inbox/, where `answer` and `reply` answer them; `wait` returns 3 while one is pending.
+MCP servers tied to another folder (local scope in ~/.claude.json, project scope in .mcp.json) reach the child through
+the session's MCP config, an owner-only subagent-mcp-*.json in the user's temp folder: from the repo of a scratch
+worktree, mcp_from, --mcp-from, plus the project's mcp_servers. It may hold tokens: only its path is in argv, and it is
+removed when the run ends and by clean.
 """
-import argparse, json, os, re, secrets, shlex, shutil, signal, stat, subprocess, sys, threading, time, uuid
+import argparse, json, os, re, secrets, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -678,6 +682,175 @@ def unlanded_commits(wt: dict) -> int:
     return int(res.stdout.strip() or 0)
 
 
+def main_checkout(root: Path):
+    """The main checkout of the repo a worktree belongs to: the first entry of `git worktree list`"""
+    res = git(root, "worktree", "list", "--porcelain", check=False)
+    first = next((line[9:] for line in res.stdout.splitlines() if line.startswith("worktree ")), None)
+    return Path(first).resolve() if res.returncode == 0 and first else None
+
+
+# ---------- MCP servers tied to a folder ----------
+# Claude Code keeps "local" scope servers in ~/.claude.json under projects["<abs path>"].mcpServers and "project" scope
+# servers in <folder>/.mcp.json; a session gets them only when it starts in that folder. A subagent working elsewhere
+# (a scratch worktree, --readonly) gets them through the session's --mcp-config file. Those definitions may hold
+# tokens, so that file is owner-only, never printed, and removed when the run ends and by clean.
+
+def claude_json() -> Path:
+    """Claude Code's global config: $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json (a legacy
+    .config.json in the config folder wins, as in Claude Code)"""
+    legacy = CONFIG_DIR / ".config.json"
+    if legacy.is_file():
+        return legacy
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base).expanduser() if base else Path.home()) / ".claude.json"
+
+
+def path_key(path) -> str:
+    """A folder as Claude Code's projects keys compare: forward slashes, no trailing slash, any case on Windows"""
+    p = str(path).replace("\\", "/")
+    p = p.rstrip("/") or "/"
+    return p.lower() if WIN else p
+
+
+def project_entries(cj: dict, folder: Path) -> list:
+    """The ~/.claude.json project entries of a folder, matched by its absolute and its resolved path. On Windows
+    several entries can match (D:/x and d:/x); later ones win when merged."""
+    keys = {path_key(os.path.abspath(folder)), path_key(Path(folder).resolve())}
+    projects = cj.get("projects") if isinstance(cj.get("projects"), dict) else {}
+    return [v for k, v in projects.items() if path_key(k) in keys and isinstance(v, dict)]
+
+
+def read_json_quiet(path: Path, what: str, notes: list):
+    """A JSON object from a file, or {} with a note when it is missing or invalid (never its content)"""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        notes.append(f"{what} {path} skipped: not valid JSON ({type(e).__name__})")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def server_map(value, what: str, notes: list) -> dict:
+    """name -> definition, keeping only object definitions"""
+    if not isinstance(value, dict):
+        return {}
+    bad = [k for k, v in value.items() if not isinstance(v, dict)]
+    if bad:
+        notes.append(f"{what}: skipped servers that are not objects: {', '.join(bad)}")
+    return {k: v for k, v in value.items() if isinstance(v, dict)}
+
+
+def folder_servers(folder: Path, cj: dict, user_settings: list, notes: list) -> dict:
+    """A folder's servers as a session started there gets them: .mcp.json (project scope) that the user approved for
+    that folder, then local scope from ~/.claude.json, which wins on a name clash. Approval as Claude Code records it:
+    enableAllProjectMcpServers or enabledMcpjsonServers, minus disabledMcpjsonServers, in the user settings, the
+    folder's .claude/settings.local.json or its ~/.claude.json entry. A repo's committed .claude/settings.json can't
+    approve its own servers here. Servers turned off in that folder (disabledMcpServers) are left out."""
+    entries = project_entries(cj, folder)
+    sources = [*user_settings, read_json_quiet(folder / ".claude" / "settings.local.json", "settings", notes), *entries]
+    enabled, disabled, enable_all, off = set(), set(), False, set()
+    for src in sources:
+        enable_all = enable_all or src.get("enableAllProjectMcpServers") is True
+        for key, into in (("enabledMcpjsonServers", enabled), ("disabledMcpjsonServers", disabled),
+                          ("disabledMcpServers", off)):
+            if isinstance(src.get(key), list):
+                into.update(x for x in src[key] if isinstance(x, str))
+    shared = server_map(read_json_quiet(folder / ".mcp.json", ".mcp.json", notes).get("mcpServers"),
+                        f"{folder / '.mcp.json'}", notes)
+    pending = sorted(n for n in shared if n not in disabled and not (enable_all or n in enabled))
+    if pending:
+        notes.append(f"{folder / '.mcp.json'}: not approved in that folder, left out: {', '.join(pending)} (approve "
+                     "them in a Claude Code session there, or copy them into the project's mcp_servers)")
+    servers = {n: v for n, v in shared.items() if n not in disabled and (enable_all or n in enabled)}
+    for e in entries:
+        servers.update(server_map(e.get("mcpServers"), f"local servers of {folder}", notes))
+    return {n: v for n, v in servers.items() if n not in off}
+
+
+def mcp_folders(a, config: dict, meta: dict) -> list:
+    """Folders whose servers a run gets, in order (a later folder wins on a name clash): with --isolation worktree the
+    repo, with --write-root the worktree's main checkout (unless --no-mcp-from-repo or "mcp_from_repo": false), then
+    the project's mcp_from, then --mcp-from"""
+    out = []
+    wt = meta.get("worktree") or {}
+    if not getattr(a, "no_mcp_from_repo", False) and config.get("mcp_from_repo", True) is not False:
+        if meta.get("mode") == "worktree" and wt.get("repo"):
+            out.append(Path(wt["repo"]))
+        elif meta.get("mode") == "write_root" and Path(meta["cwd"]).is_dir():
+            main = main_checkout(Path(meta["cwd"]))
+            if main and main != Path(meta["cwd"]).resolve():
+                out.append(main)
+    out += config_mcp_folders(a, config)
+    unique = {}
+    for f in out:  # the same folder twice: its last position counts
+        unique.pop(path_key(f), None)
+        unique[path_key(f)] = f
+    return list(unique.values())
+
+
+def config_mcp_folders(a, config: dict) -> list:
+    """mcp_from and --mcp-from as absolute folders; a missing folder stops the run before anything is made"""
+    listed = config.get("mcp_from") or []
+    if isinstance(listed, str) or not isinstance(listed, list) or not all(isinstance(x, str) for x in listed):
+        die("mcp_from in the project config must be a list of folders")
+    out = []
+    for x in [*listed, *(getattr(a, "mcp_from", None) or [])]:
+        p = Path(x).expanduser().resolve()
+        if not p.is_dir():
+            die(f"MCP folder not found: {x}")
+        out.append(p)
+    return out
+
+
+def collect_mcp(folders: list, inline, notes: list) -> dict:
+    """The servers of each folder, a later folder winning, then the project's mcp_servers on top"""
+    if inline is not None and not isinstance(inline, dict):
+        die("mcp_servers in the project config must be a mapping of name to server, as in .mcp.json")
+    servers = {}
+    if folders:
+        cj = read_json_quiet(claude_json(), "Claude Code config", notes)
+        user = [read_json_quiet(CONFIG_DIR / n, "settings", notes) for n in ("settings.json", "settings.local.json")]
+        for f in folders:
+            servers.update(folder_servers(f, cj, user, notes))
+    servers.update(server_map(inline, "mcp_servers", notes))
+    return servers
+
+
+MCP_PREFIX = "subagent-mcp-"  # the session MCP config's name in the temp folder
+
+
+def write_mcp_file(data) -> str:
+    """The session's MCP config as a new file in the user's temp folder, made by mkstemp: owner-only (0600 on POSIX;
+    on Windows %LOCALAPPDATA%\\Temp, which only the user and administrators can read). Returns its path."""
+    fd, path = tempfile.mkstemp(prefix=MCP_PREFIX, suffix=".json", dir=tempfile.gettempdir())
+    try:
+        os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
+    finally:
+        os.close(fd)
+    return path
+
+
+def drop_mcp_file(meta: dict, log=None):
+    """Remove the session's MCP config (it may hold tokens of folder servers) once the run is over. Only a file this
+    tool made: named subagent-mcp-*.json, in the temp folder."""
+    path = meta.pop("mcp_file", None)
+    if not path:
+        return
+    f = Path(path)
+    if not (f.name.startswith(MCP_PREFIX) and f.suffix == ".json"):
+        return report(f"not removing {f}: not a session MCP config", log)
+    for _ in range(40):
+        try:
+            f.unlink(missing_ok=True)
+            return
+        except PermissionError:  # Windows: still open for a moment
+            time.sleep(0.05)
+    meta["mcp_file"] = path  # clean tries again
+    report(f"could not remove {f}; remove it by hand or with clean", log)
+
+
 # ---------- running ----------
 
 def session_paths(project: str, session: str):
@@ -717,6 +890,9 @@ def read_inputs(a, config: dict) -> dict:
         auth_secret(config)
     auth_values(config)
     child_env(config)
+    config_mcp_folders(a, config)  # a missing --mcp-from folder ends the run now, too
+    if config.get("mcp_servers") is not None and not isinstance(config["mcp_servers"], dict):
+        die("mcp_servers in the project config must be a mapping of name to server, as in .mcp.json")
     return {"prompt": prompt, "schema": schema, "claude": claude_bin(config)}
 
 
@@ -728,7 +904,7 @@ def prepare(a, config: dict, meta: dict, sdir: Path, inputs: dict):
     denies = [f"{t}({rule_path(d)}/**)" for d in locked for t in ("Edit", "Write", "NotebookEdit")]
     for link in (meta.get("worktree") or {}).get("links", []):  # writes through a link would reach the real folder
         denies += [f"{t}({rule_path(Path(link))}/**)" for t in ("Edit", "Write", "NotebookEdit")]
-    files = {k: sdir / f"{s}.{k}" for k in ("settings.json", "system.md", "agents.json", "prompt.md", "mcp.json")}
+    files = {k: sdir / f"{s}.{k}" for k in ("settings.json", "system.md", "agents.json", "prompt.md")}
     parent = meta["parent"]
     # dontAsk denies whatever no rule allows. Asking the parent needs a mode that asks (default), so the rules still
     # allow and deny first and only the rest goes to the permission prompt tool. An agent's permissionMode is kept
@@ -755,12 +931,26 @@ def prepare(a, config: dict, meta: dict, sdir: Path, inputs: dict):
         args += ["--permission-mode", mode]
     args += ["--settings", str(files["settings.json"]), "--setting-sources", "user,project,local",
              "--model", meta["model"], "--effort", meta["effort"]]
-    if parent["tools"]:  # non-secret: how to start `subagent.py mcp` for this session
-        server = {"type": "stdio", "command": sys.executable,
-                  "args": ["-I", str(Path(__file__).resolve()), "mcp", "--project", meta["project"], "--session", s,
-                           "--timeout", str(parent["timeout"]), *(["--permissions"] if parent["permissions"] else [])]}
-        save_json(files["mcp.json"], {"mcpServers": {PARENT_SERVER: server}})
-        args += ["--mcp-config", str(files["mcp.json"])]
+    # The session's MCP config: servers tied to other folders (see mcp_folders), and the parent channel. Without
+    # --strict-mcp-config, so the user's, plugin and working-folder servers still load; a server given here wins over
+    # one of the same name from those, as local scope wins over project and user scope.
+    notes, folders = [], mcp_folders(a, config, meta)
+    servers = collect_mcp(folders, config.get("mcp_servers"), notes)
+    if PARENT_SERVER in servers:
+        notes.append(f"a folder server named {PARENT_SERVER} was replaced by this tool's own")
+        servers.pop(PARENT_SERVER)
+    meta["mcp"] = {"folders": [str(f) for f in folders], "servers": sorted(servers)}  # names only, never definitions
+    for n in notes:
+        print(f"subagent: {n}", file=sys.stderr)
+    if parent["tools"]:  # how to start `subagent.py mcp` for this session
+        servers[PARENT_SERVER] = {"type": "stdio", "command": sys.executable,
+                                  "args": ["-I", str(Path(__file__).resolve()), "mcp", "--project", meta["project"],
+                                           "--session", s, "--timeout", str(parent["timeout"]),
+                                           *(["--permissions"] if parent["permissions"] else [])]}
+    drop_mcp_file(meta)  # an earlier run's, if it was left
+    if servers:  # owner-only, may hold tokens; only its path goes into argv, and meta records it for removal
+        meta["mcp_file"] = write_mcp_file({"mcpServers": servers})
+        args += ["--mcp-config", meta["mcp_file"]]
     if parent["permissions"]:
         args += ["--permission-prompt-tool", PROMPT_TOOL]
     elif mode not in ("dontAsk", "bypassPermissions"):  # auto, or a mode that asks: what would prompt is denied
@@ -1030,6 +1220,7 @@ def finalize(meta_file: Path, meta: dict, state: str, answer: str = ""):
     """Once per run, after it ended (done, error, stopped or died): close requests nobody answered, fire SubagentStop
     hooks, auto-clean an unchanged worktree, then record the final state, and run on_done for a background run. The
     state is saved only after the worktree step, so whoever sees it sees the worktree's outcome too."""
+    drop_mcp_file(meta)  # first, every time: it may hold tokens (meta is saved below, or by the caller)
     if meta.get("finalized") == run_key(meta):
         return
     meta["finalized"] = run_key(meta)
@@ -1514,6 +1705,8 @@ def cmd_status(a) -> int:
         if a.session and meta.get("claude"):  # the last run's binary, as the run log records it for every run
             print(f"    claude: {meta['claude']['bin']} ({meta['claude']['version']}), permission mode "
                   f"{meta.get('permission_mode')}")
+        if a.session and (meta.get("mcp") or {}).get("servers"):  # names only; the definitions are never shown
+            print(f"    MCP servers from folders: {', '.join(meta['mcp']['servers'])}")
         sdir, s = f.parent, meta["name"]
         for r in pending_requests(sdir, s) if state_of(meta) in ACTIVE else []:
             print(describe_request(meta["project"], s, r))
@@ -1681,6 +1874,10 @@ def cmd_clean(a) -> int:
         remove_transcripts(meta, done)
     elif meta.get("cwd"):
         done.append(f"no: kept the child's transcripts in {transcripts_dir(meta['cwd'])} (clean --transcripts removes them)")
+    mcp_file = meta.get("mcp_file")
+    if mcp_file and Path(mcp_file).exists():  # left by a run that ended without its after-run steps
+        drop_mcp_file(meta)
+        done.append(f"MCP config {mcp_file}")
     for folder in (sdir / f"{a.session}.cwd", inbox(sdir, a.session)):
         if folder.is_dir():
             shutil.rmtree(folder)  # does not follow links or junctions
@@ -1688,8 +1885,8 @@ def cmd_clean(a) -> int:
     for f in sorted(sdir.glob(f"{a.session}.*")):
         if f.is_file() and f.name[len(a.session) + 1:] in ("json", "settings.json", "system.md", "agents.json",
                                                                "prompt.md", "out.md", "out.json", "log", "json.tmp",
-                                                               "mcp.json", "messages.jsonl", "messages.seen",
-                                                               "requests.jsonl"):
+                                                               "mcp.json", "messages.jsonl",
+                                                               "messages.seen", "requests.jsonl"):
             f.unlink()
             done.append(f"file {f.name}")
     print("\n".join(x.removeprefix("no: ") if x.startswith("no") else f"removed {x}" for x in done))
@@ -1757,6 +1954,11 @@ def main():
                        help="keep a worktree this tool made even when the run left it unchanged")
         p.add_argument("--on-done", metavar="COMMAND",
                        help="shell command run when a background run ends or waits for an answer")
+        p.add_argument("--mcp-from", action="append", metavar="DIR",
+                       help="also give the child the local- and project-scope MCP servers of this folder (repeatable)")
+        p.add_argument("--no-mcp-from-repo", action="store_true",
+                       help="don't add the MCP servers of --repo's folder (worktree) or of the main checkout "
+                            "(--write-root)")
         p.add_argument("--background", action="store_true")
         if name == "run":
             p.add_argument("--agent")

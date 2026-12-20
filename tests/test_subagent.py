@@ -31,8 +31,14 @@ mode = "default" if "REFUSE_AUTO" in prompt else opt("--permission-mode") or "de
 print(json.dumps({"type": "system", "subtype": "init", "permissionMode": mode, "claude_code_version": version}),
       flush=True)
 text = "no channel"
-if opt("--mcp-config"):
-    server = json.loads(Path(opt("--mcp-config")).read_text(encoding="utf-8"))["mcpServers"]["subagent_parent"]
+server = None
+if opt("--mcp-config"):  # recorded for the tests, since the file is removed after the run
+    config_file = Path(opt("--mcp-config"))
+    servers = json.loads(config_file.read_text(encoding="utf-8"))["mcpServers"]
+    Path(os.environ["FAKE_LOG"] + ".mcp").open("a", encoding="utf-8").write(json.dumps(
+        {"file": str(config_file), "servers": servers, "mode": config_file.stat().st_mode & 0o777}) + "\n")
+    server = servers.get("subagent_parent")
+if server:
     p = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     n = 0
     def rpc(method, params=None):
@@ -445,6 +451,9 @@ class EndToEnd(Base):
         sdir = self.home / "sessions" / "t"
         self.assertEqual(lines(sdir / "e6.requests.jsonl")[-1]["outcome"], "abandoned")
         self.assertFalse((sdir / "e6.inbox").exists())
+        # the session's MCP config goes when the run is stopped
+        self.assertFalse(Path(lines(Path(str(self.tmp / "fake.log") + ".mcp"))[-1]["file"]).exists())
+        self.assertNotIn("mcp_file", json.loads((sdir / "e6.json").read_text()))
         self.cli("clean", "--project", "t", "--session", "e6", check=0)
 
     def test_changed_worktree_stays(self):
@@ -565,6 +574,167 @@ class EndToEnd(Base):
         self.cli("clean", "--project", "t", "--session", "b1", "--transcripts", check=0)
         self.assertFalse((folder / f"{meta['session_id']}.jsonl").exists())
         self.assertTrue((folder / "someone-else.jsonl").exists())
+
+
+class McpFolders(Base):
+    """Local- and project-scope MCP servers of other folders: collection, path matching, the session file's merge with
+    the parent channel, its permissions and removal, and the worktree defaults"""
+    TOKEN = "tok-not-a-real-secret-123"
+
+    def setUp(self):
+        self.cj = self.cfg / ".claude.json"  # Claude Code's global config under CLAUDE_CONFIG_DIR
+        self.addCleanup(self.cj.unlink, missing_ok=True)
+        self.addCleanup((self.repo / ".mcp.json").unlink, missing_ok=True)
+        self.sdir = self.home / "sessions" / "t"
+
+    def key(self, path: Path) -> str:
+        """The folder as Claude Code writes it in ~/.claude.json; on Windows with the drive letter's case flipped"""
+        p = str(path).replace("\\", "/")
+        return p[0].swapcase() + p[1:] if os.name == "nt" else p
+
+    def write_folder_config(self, folder: Path, local: dict, shared=None, entry=None):
+        projects = {self.key(folder): {"mcpServers": local, **(entry or {})}, "/elsewhere": {"mcpServers": {"x": {}}}}
+        self.cj.write_text(json.dumps({"projects": projects}), encoding="utf-8")
+        if shared is not None:
+            (folder / ".mcp.json").write_text(json.dumps({"mcpServers": shared}), encoding="utf-8")
+
+    def brief(self, text="x"):
+        f = self.tmp / "brief.md"
+        f.write_text(text)
+        return str(f)
+
+    def mcp_log(self) -> list:
+        return lines(Path(str(self.tmp / "fake.log") + ".mcp"))
+
+    def test_path_key(self):
+        k = self.m.path_key
+        self.assertEqual(k("/a/b/"), "/a/b")
+        self.assertEqual(k("/"), "/")
+        if os.name == "nt":
+            self.assertEqual(k("D:\\Work\\Repo\\"), k("d:/work/repo"))
+        else:
+            self.assertNotEqual(k("/Work/repo"), k("/work/repo"))
+        cj = {"projects": {self.key(self.repo): {"mcpServers": {"a": {"url": "1"}}},
+                           self.key(self.repo) + "/": {"mcpServers": {"b": {"url": "2"}}},
+                           self.key(self.repo) + "-sa-x": {"mcpServers": {"c": {}}}}}
+        self.assertEqual([list(e["mcpServers"]) for e in self.m.project_entries(cj, self.repo)], [["a"], ["b"]])
+
+    def test_collect(self):
+        other = self.tmp / "other-folder"
+        other.mkdir(exist_ok=True)
+        (other / ".mcp.json").write_text(json.dumps({"mcpServers": {"db": {"command": "other-db"}}}))
+        self.write_folder_config(
+            self.repo,
+            local={"db": {"type": "http", "url": "https://local", "headers": {"Authorization": self.TOKEN}},
+                   "off": {"command": "x"}},
+            shared={"db": {"command": "shared-db"}, "docs": {"command": "docs"}, "new": {"command": "pending"},
+                    "no": {"command": "rejected"}, "bad": "not an object"},
+            entry={"enabledMcpjsonServers": ["docs", "no", "bad"], "disabledMcpjsonServers": ["no"],
+                   "disabledMcpServers": ["off"]})
+        (other / ".claude").mkdir(exist_ok=True)
+        (other / ".claude" / "settings.local.json").write_text(json.dumps({"enableAllProjectMcpServers": True}))
+        notes = []
+        got = self.m.collect_mcp([self.repo], None, notes)
+        self.assertEqual(got, {"db": {"type": "http", "url": "https://local", "headers": {"Authorization": self.TOKEN}},
+                               "docs": {"command": "docs"}})  # local beats .mcp.json; pending, rejected, off left out
+        self.assertTrue(any("new" in n and "not approved" in n for n in notes), notes)
+        self.assertFalse(any(self.TOKEN in n for n in notes))
+        # a later folder wins, and the project's mcp_servers win over every folder
+        got = self.m.collect_mcp([self.repo, other], {"docs": {"command": "mine"}}, [])
+        self.assertEqual((got["db"], got["docs"]), ({"command": "other-db"}, {"command": "mine"}))
+        # a committed .claude/settings.json can't approve its own servers
+        (other / ".claude" / "settings.local.json").unlink()
+        (other / ".claude" / "settings.json").write_text(json.dumps({"enableAllProjectMcpServers": True}))
+        self.assertEqual(self.m.collect_mcp([other], None, []), {})
+        self.cj.write_text("{broken")
+        notes = []
+        self.assertEqual(self.m.collect_mcp([self.repo], {"z": {"command": "z"}}, notes), {"z": {"command": "z"}})
+        self.assertTrue(any("not valid JSON" in n for n in notes))
+
+    def test_worktree_default_merge_and_removal(self):
+        self.write_folder_config(self.repo, local={"gh": {"type": "http", "url": "https://x", "headers": {
+            "Authorization": f"Bearer {self.TOKEN}"}}}, shared={"docs": {"command": "docs"}},
+            entry={"enabledMcpjsonServers": ["docs"]})
+        r = self.cli("run", "--project", "t", "--session", "mc1", "--isolation", "worktree", "--repo", str(self.repo),
+                     "--parent-tools", "--ask-timeout", "1", "--no-parent-hooks", "--prompt-file", self.brief(),
+                     check=0)
+        rec = self.mcp_log()[-1]
+        self.assertEqual(sorted(rec["servers"]), ["docs", "gh", "subagent_parent"])  # merged with the parent channel
+        self.assertEqual(rec["servers"]["gh"]["headers"]["Authorization"], f"Bearer {self.TOKEN}")
+        if os.name != "nt":
+            self.assertEqual(rec["mode"], 0o600)
+        args = json.loads((self.tmp / "fake.log").read_text().splitlines()[-1])
+        self.assertIn("--mcp-config", args)
+        self.assertNotIn("--strict-mcp-config", args)
+        self.assertFalse(Path(rec["file"]).exists())  # removed when the run finished
+        self.assertTrue(Path(rec["file"]).name.startswith("subagent-mcp-"))
+        self.assertEqual(Path(rec["file"]).parent.resolve(), Path(tempfile.gettempdir()).resolve())  # not in sessions/
+        self.assertFalse(any(self.TOKEN in str(p.read_bytes()) for p in self.sdir.glob("mc1.*") if p.is_file()))
+        self.assertNotIn(self.TOKEN, r.stdout + r.stderr + json.dumps(args))
+        meta = json.loads((self.sdir / "mc1.json").read_text())
+        self.assertEqual(meta["mcp"]["servers"], ["docs", "gh"])
+        self.assertNotIn("mcp_file", meta)  # dropped with the file
+        # cont: the repo's servers again; --no-mcp-from-repo leaves them out (and with no server, no --mcp-config)
+        self.cli("cont", "--project", "t", "--session", "mc1", "--no-mcp-from-repo", "--prompt-file", self.brief(),
+                 check=0)
+        self.assertNotIn("--mcp-config", json.loads((self.tmp / "fake.log").read_text().splitlines()[-1]))
+        self.cli("clean", "--project", "t", "--session", "mc1", check=0)
+
+    def test_write_root_and_mcp_from(self):
+        wt = self.work / "repo-sa-wr"
+        subprocess.run(["git", "worktree", "add", "-q", str(wt), "-b", "sa-wr"], cwd=self.repo, check=True)
+        self.addCleanup(subprocess.run, ["git", "branch", "-D", "sa-wr"], cwd=self.repo, capture_output=True)
+        self.addCleanup(subprocess.run, ["git", "worktree", "remove", "--force", str(wt)], cwd=self.repo,
+                        capture_output=True)
+        self.write_folder_config(self.repo, local={"main": {"command": "m"}})
+        self.cli("run", "--project", "t", "--session", "mc2", "--write-root", str(wt), "--no-parent-hooks",
+                 "--prompt-file", self.brief(), check=0)
+        self.assertEqual(list(self.mcp_log()[-1]["servers"]), ["main"])  # the main checkout's
+        # --mcp-from on a --readonly run, and a missing folder stops the run before anything is made
+        extra = self.tmp / "extra"
+        extra.mkdir(exist_ok=True)
+        (extra / ".mcp.json").write_text(json.dumps({"mcpServers": {"e": {"command": "e"}}}))
+        projects = json.loads(self.cj.read_text())["projects"]
+        projects[self.key(extra)] = {"enabledMcpjsonServers": ["e"]}
+        self.cj.write_text(json.dumps({"projects": projects}))
+        self.cli("run", "--project", "t", "--session", "mc3", "--readonly", "--mcp-from", str(extra), "--no-parent-hooks",
+                 "--prompt-file", self.brief(), check=0)
+        self.assertEqual(list(self.mcp_log()[-1]["servers"]), ["e"])
+        r = self.cli("run", "--project", "t", "--session", "mc4", "--readonly", "--mcp-from", str(self.tmp / "nope"),
+                     "--prompt-file", self.brief(), check=1)
+        self.assertIn("MCP folder not found", r.stderr)
+        self.assertFalse((self.sdir / "mc4.json").exists())
+        for s in ("mc2", "mc3"):
+            self.cli("clean", "--project", "t", "--session", s, check=0)
+
+    def test_removed_on_died_and_clean(self):
+        # a run whose process is gone: status finds it died and removes the file
+        meta = {"name": "mc5", "project": "t", "session_id": "0", "state": "running", "pid": 999999999, "model": "m",
+                "cwd": None, "runs": [], "queued": "2026-01-01T00:00:00+00:00", "run_id": "r1", "parent_hooks": False,
+                "started": "2026-01-01T00:00:00+00:00"}
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        first = Path(self.m.write_mcp_file({"mcpServers": {"s": {"env": {"T": self.TOKEN}}}}))
+        self.addCleanup(first.unlink, missing_ok=True)
+        if os.name != "nt":
+            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+        (self.sdir / "mc5.json").write_text(json.dumps({**meta, "mcp_file": str(first)}))
+        self.assertIn("died", self.cli("status", "--project", "t", "--session", "mc5", check=0).stdout)
+        self.assertFalse(first.exists())
+        self.assertNotIn("mcp_file", json.loads((self.sdir / "mc5.json").read_text()))
+        # clean finds one left behind through meta
+        second = Path(self.m.write_mcp_file({"mcpServers": {}}))
+        self.addCleanup(second.unlink, missing_ok=True)
+        saved = json.loads((self.sdir / "mc5.json").read_text())
+        (self.sdir / "mc5.json").write_text(json.dumps({**saved, "mcp_file": str(second)}))
+        out = self.cli("clean", "--project", "t", "--session", "mc5", check=0).stdout
+        self.assertFalse(second.exists())
+        self.assertIn("MCP config", out)
+        self.assertEqual(sorted(self.sdir.glob("mc5.*")), [])
+        # a path in meta that is not a session MCP config is never removed
+        other = self.tmp / "keep.json"
+        other.write_text("{}")
+        self.m.drop_mcp_file({"mcp_file": str(other)})
+        self.assertTrue(other.exists())
 
 
 if __name__ == "__main__":

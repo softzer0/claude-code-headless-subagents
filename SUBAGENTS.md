@@ -94,6 +94,7 @@ Never put secrets in a brief.
 
 - **Rules, not a sandbox.** Whatever the user's `~/.claude/settings.json` allows carries over to subagents, so broad allows there widen what they may do. An allowed shell command can still write files outside the working folder.
 - **MCP tools act on real accounts.** Subagents load the user's MCP servers. Say in the brief which may be used, if any.
+- **MCP servers tied to a folder:** a worktree run (`--isolation worktree`, `--write-root`) also gets the repo's local- and project-scope MCP servers; add another folder's with `--mcp-from <dir>`, skip the repo's with `--no-mcp-from-repo`.
 - **No claude.ai connectors with API-key auth.** That is Claude Code's rule. A subagent billed to an API key, a gateway or a cloud provider gets the configured MCP servers, but not the user's claude.ai connectors.
 - **Transcripts:** each child keeps its transcript and auto-memory under `~/.claude/projects/<slug>/`, where the slug is its working folder with every character other than a letter or digit replaced by `-`. They stay, as in Claude Code. `clean --transcripts` removes them; in a folder of the user's (`--cwd`, `--write-root`) only that session's transcript.
 - **Permission mode:** `auto` by default, so a classifier approves or blocks what no rule settles. If a run fails with `auto_mode_unavailable`, auto mode isn't available there; tell the user, who can set `"permission_mode": "dontAsk"` in the project config (or pass `--permission-mode dontAsk` for one run if the user agrees). Don't switch modes silently.

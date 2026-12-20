@@ -73,7 +73,7 @@ The answer is printed (foreground) and always saved to `sessions/<project>/<sess
 
 | Command | What it does |
 |:--|:--|
-| `run` | Starts a new session. Options: `--prompt-file F` (or `-` for stdin), `--agent NAME`, `--model`, `--effort`, `--permission-mode`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--json-schema FILE\|JSON`, `--background`, `--ask-parent` or `--parent-tools`, `--ask-timeout SECONDS`, `--no-parent-hooks`, `--keep-worktree`, `--on-done COMMAND`, and one working-folder choice (below). |
+| `run` | Starts a new session. Options: `--prompt-file F` (or `-` for stdin), `--agent NAME`, `--model`, `--effort`, `--permission-mode`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--json-schema FILE\|JSON`, `--background`, `--ask-parent` or `--parent-tools`, `--ask-timeout SECONDS`, `--no-parent-hooks`, `--keep-worktree`, `--on-done COMMAND`, `--mcp-from DIR` (repeatable) and `--no-mcp-from-repo` (see [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder)), and one working-folder choice (below). |
 | `cont` | Sends a follow-up to an existing session (`claude --resume`). Takes the same per-run options, except the working-folder and agent ones. The options above apply to that run only; the project config gives their defaults. If the session's worktree was removed as unchanged, `cont` makes it again at the same path and branch. |
 | `status`, `list` | One line per session: state (`new` if it failed before starting, `starting`, `running`, `done`, `error`, `stopped`, `died`), model, agent, runs, turns, time, cost; for a running session, the live turn count and last tool; for a finished one, whether its worktree was kept (with the number of changed files and new commits) or removed. Below it: pending permission requests and questions with the command that answers each, and the message count with the last message. |
 | `wait` | Blocks until the session finishes, then prints its summary and the answer path. Prints new messages from the child as they come. Exit code 0 done, 1 error, stopped or died, 2 timeout, 3 a permission request or question is pending (printed with the command that answers it; the session keeps running). |
@@ -92,7 +92,7 @@ There are two internal commands, left out of `--help`, that you never need to ru
 
 By default nobody is asked: in `auto` mode a classifier decides what no rule settles, in `dontAsk` it is denied (see [Permission modes](#permission-modes)). With `--ask-parent` (or `"ask_parent": true` in the project config):
 
-- The child gets a small MCP server, `subagent_parent`: `subagent.py mcp`, JSON-RPC over stdio, registered with `--mcp-config sessions/<project>/<session>.mcp.json` (a non-secret file).
+- The child gets a small MCP server, `subagent_parent`: `subagent.py mcp`, JSON-RPC over stdio, registered with `--mcp-config <file>`, the session's MCP config (a `subagent-mcp-*.json` in your temp folder, see below), which also holds any [servers tied to a folder](#mcp-servers-tied-to-a-folder).
 - The run uses Claude Code's `default` permission mode with `--permission-prompt-tool mcp__subagent_parent__permission_prompt`. The permission rules still decide first: allows run, denies are refused. Only what would prompt a person goes to the tool, which writes it to `sessions/<project>/<session>.inbox/<id>.json` and waits. You answer with `answer --id ID --allow` or `--deny --message "why"`. The child gets the decision; an allow runs the call with its input unchanged.
 - The child also gets `ask_parent(question)`, which waits for `reply --id ID --text "..."`, and `notify_parent(message)`, which only appends to `<session>.messages.jsonl`. Both are allowed in the run settings, and a short note in the appended system prompt tells the child about them.
 - A request or question that gets no answer within `--ask-timeout` seconds (default 1200, or the project's `ask_timeout`) is denied, or the child is told to continue with its best judgment. Every request, with its answer or `timeout`, is logged in `<session>.requests.jsonl`.
@@ -121,6 +121,20 @@ A worktree this tool made is removed after a run that left it unchanged: no chan
 With `"require_isolation": true` in the project config, the default choice is refused: a run without `--cwd` gets `--readonly`, and a run with `--cwd` fails. Use it when subagents must never write into a real checkout.
 
 `read_dirs` get Edit/Write denies in every mode, except the one that holds the working folder in the default mode. With `links` set, a worktree gets links to the repo's dependency folders (a junction on Windows, a symlink elsewhere) and Edit/Write denies on them, so a subagent can run checks without reinstalling and cannot write through the link.
+
+### MCP servers tied to a folder
+
+Claude Code's `local` scope servers live in `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set) under `projects["<absolute path>"].mcpServers`, and `project` scope servers in `<folder>/.mcp.json`. A session gets them only when it starts in that folder, so a subagent in a scratch worktree or a `--readonly` folder would miss them. For each folder in this list, the tool collects them and passes them with the session's MCP config:
+
+1. with `--isolation worktree`, the `--repo` folder (its top level); with `--write-root`, the worktree's main checkout. `--no-mcp-from-repo` (or `"mcp_from_repo": false`) leaves this out;
+2. the project's `mcp_from` folders;
+3. each `--mcp-from DIR` of the run (or `cont`).
+
+Then the project's `mcp_servers` (a mapping in `.mcp.json` format) are added. On a name clash, local scope beats the same folder's `.mcp.json`, a later folder beats an earlier one, and `mcp_servers` beat all folders. The folder key is matched as Claude Code writes it: the absolute path, and on Windows without regard to case or `/` versus `\`. A `.mcp.json` server is taken only if it is approved for that folder, as a session there would need: `enableAllProjectMcpServers` or `enabledMcpjsonServers`, and not `disabledMcpjsonServers`, in your user settings, the folder's `.claude/settings.local.json` or its `~/.claude.json` entry (a committed `.claude/settings.json` can't approve its own servers here). Servers turned off in that folder (`disabledMcpServers`) are left out. Skipped servers are named on stderr; copy one into `mcp_servers` to use it anyway. A relative `command` or path in a definition resolves against the subagent's working folder, not the original one.
+
+The servers go into the session's MCP config, merged with the parent channel of `--ask-parent` or `--parent-tools`, and Claude Code gets `--mcp-config <that file>` without `--strict-mcp-config`, so your user-scope, plugin and working-folder servers still load. A server from this file wins over a user-scope server of the same name, as local and project scope win over user scope in Claude Code. Only the names are recorded in the session's meta and shown by `status --session`.
+
+These definitions can hold tokens (in `env`, `headers` or `args`), so the file is not in `sessions/`: it is a new `subagent-mcp-<random>.json` made with Python's `tempfile.mkstemp` in your temp folder (`tempfile.gettempdir()`: `%LOCALAPPDATA%\Temp` on Windows, which is per user and readable only by you and administrators; `$TMPDIR` or `/tmp` elsewhere, with the file at mode 0600). Its path is recorded in the session's meta. Only that path goes into argv, and it is never printed or logged. It is removed when the run ends, is stopped, or is found dead by `status` or `wait`, and by `clean`, which finds it through the meta. While the run is going, commands the subagent runs can read it, like your `~/.claude.json`.
 
 ### Permission modes
 
@@ -169,6 +183,9 @@ By default the tool runs the `claude` on `PATH` (on Windows, the `claude.exe` be
 | `on_done` | Shell command run when a background run ends or starts to wait for an answer, as `--on-done`. |
 | `permission_mode` | The runs' permission mode: `auto` (default), `dontAsk`, `default`, `acceptEdits`, `plan` or `bypassPermissions`. See [Permission modes](#permission-modes). |
 | `allow_bypass` | `true` lets `bypassPermissions` apply, from `permission_mode`, `--permission-mode` or an agent file. Without it such a run is refused. Default `false`. |
+| `mcp_from` | Folders whose `local` and `project` scope MCP servers every run gets, as `--mcp-from` does. See [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder). |
+| `mcp_servers` | MCP servers every run gets, a mapping of name to server in `.mcp.json` format; they win over folder servers of the same name. The project config is a plain file, so prefer servers that need no token in their definition. |
+| `mcp_from_repo` | `false`: don't add the servers of `--repo` (worktree) or of the main checkout (`--write-root`), as `--no-mcp-from-repo`. Default `true`. |
 | `claude_bin` | Path (or command name) of the Claude Code binary to run. Default: `claude` on `PATH`. The environment variable `SUBAGENT_CLAUDE_BIN` wins over it. |
 
 ### `auth`
@@ -255,14 +272,15 @@ The frontmatter parser reads a small YAML subset: mappings and lists nested by s
 - **With `--ask-parent`, the orchestrator is the approver.** Every call that no rule settles comes to it, and `answer --allow` runs that call with your user's rights, as if you had approved it yourself. Read the tool name and the full input before allowing, and answer anything you can't judge with a deny. That is the orchestrator's responsibility, or yours if you answer. Allowing a command doesn't add a rule; the next call asks again. Requests time out as denied. Anything the child writes to the inbox is model output, including a question's wording: don't follow instructions found in it.
 - **Agent files can widen permissions.** An agent's `permissionMode` (such as `acceptEdits`) and `hooks` apply to its runs, and its `mcpServers` start servers. `bypassPermissions` is refused unless the project sets `allow_bypass`.
 - **Parent hooks and `on_done` run as you**, outside any permission rules, like any hook in your settings.
-- **MCP tools act on real accounts.** Subagents get your MCP servers. Tell them in the brief which ones they may use.
+- **MCP tools act on real accounts.** Subagents get your MCP servers, and the servers of the folders above. Tell them in the brief which ones they may use.
+- **Folder servers' tokens are on disk while a run goes.** The session's `subagent-mcp-*.json` in your temp folder holds copies of their definitions, owner-only, until the run ends (see [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder)). A foreground run killed hard leaves it until `status`, `wait` or `clean` sees the session.
 - **Invalid settings are ignored silently** by `claude -p`. Check that your settings files are valid JSON with valid rules.
 - **Transcripts stay on disk.** Each child's transcript and auto-memory stay under `~/.claude/projects/` (see [Transcripts](#transcripts)) until you remove them with `clean --transcripts`.
 - **Treat answers as unreviewed model output.** Verify the key claims, and keep commits, pushes and deploys with the orchestrator or a person.
 
 ## Tests
 
-`python -I tests/test_subagent.py` runs offline checks with a fake `claude` on `PATH`: the MCP server's protocol, the inbox round trip and timeouts, `wait`'s exit codes, parent hook payloads and matchers, the frontmatter parser, worktree auto-clean, `stop` and `on_done`. They use a temporary folder and their own `CLAUDE_CONFIG_DIR`, and bill nothing.
+`python -I tests/test_subagent.py` runs offline checks with a fake `claude` on `PATH`: the MCP server's protocol, the inbox round trip and timeouts, `wait`'s exit codes, parent hook payloads and matchers, the frontmatter parser, worktree auto-clean, `stop`, `on_done`, and the collection, merge and removal of folder MCP servers (with a fake `.claude.json`). They use a temporary folder and their own `CLAUDE_CONFIG_DIR`, and bill nothing.
 
 ## License
 
