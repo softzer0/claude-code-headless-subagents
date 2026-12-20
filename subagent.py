@@ -5,7 +5,10 @@ r"""Named, sandboxed headless Claude Code (`claude -p`) subagents. Read SUBAGENT
   python -I subagent.py cont --project NAME --session S --prompt-file F
 
 projects/NAME.json holds read_dirs, key_file, the system prompt addition and defaults; projects/NAME.settings.json is a plain
-Claude Code settings file (permissions) passed with --settings. This script only adds what `claude -p` leaves to you:
+Claude Code settings file (permissions). Each run writes sessions/NAME/S.settings.json: the user's plugins, marketplaces and
+hooks plus their allow/deny rules, merged with the project file, plus Edit/Write denies for every read_dir; never the user's
+`env` (it would bring back their auth). Hooks, plugins, MCP servers and auto-memory load as in a normal session.
+This script only adds what `claude -p` leaves to you:
 - the API key from key_file goes to the child process only (never printed or stored);
 - a session works in a folder it may write: the scratch worktree (checked to be a <repo>-sa-<x> git worktree) or an empty
   per-session folder, with read_dirs added read-only, so the settings' Edit(./**) can never reach a real checkout;
@@ -30,6 +33,33 @@ def check_scratch(root: Path, read_dirs: list[Path]):
     checkouts = [Path(line[9:]).resolve() for line in listing.splitlines() if line.startswith("worktree ")]
     if root not in checkouts or not any(inside(c, r) for c in checkouts if c != root for r in read_dirs):
         raise SystemExit(f"write root is not a worktree of a repo with a checkout inside read_dirs: {root}")
+
+
+USER_SETTINGS = Path.home() / ".claude" / "settings.json"
+# Taken from the user's settings, so subagents get the same plugins, hooks and permission rules as ordinary ones. Never `env`
+# (a parent's gateway URL, auth token and model names would replace the project's key) or other keys.
+USER_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "hooks")
+
+
+def posix(path: Path) -> str:
+    """Claude Code permission rules write an absolute Windows path as //d/dir"""
+    p = str(path).replace("\\", "/")
+    return "//" + p[0].lower() + p[2:] if re.match(r"^[A-Za-z]:/", p) else "/" + p
+
+
+def effective_settings(project_settings: Path, read_dirs: list[Path]) -> dict:
+    """The project's settings plus the user's permissions, plugins and hooks; the project's denies and the real checkouts'
+    edit denies always apply (a deny beats any allow)"""
+    project = json.loads(project_settings.read_text(encoding="utf-8"))
+    user = json.loads(USER_SETTINGS.read_text(encoding="utf-8")) if USER_SETTINGS.exists() else {}
+    merged = {k: user[k] for k in USER_KEYS if k in user}
+    merged.update({k: v for k, v in project.items() if k != "permissions"})
+    perms, user_perms = project.get("permissions", {}), user.get("permissions", {})
+    allow = user_perms.get("allow", []) + perms.get("allow", [])
+    deny = user_perms.get("deny", []) + perms.get("deny", [])
+    deny += [f"{tool}({posix(d)}/**)" for d in read_dirs for tool in ("Edit", "Write", "NotebookEdit")]
+    merged["permissions"] = {"allow": list(dict.fromkeys(allow)), "deny": list(dict.fromkeys(deny)), "defaultMode": "dontAsk"}
+    return merged
 
 
 def child_env(config: dict) -> dict:
@@ -76,8 +106,11 @@ def main():
                    "effort": a.effort or config.get("default_effort", "medium"), "runs": []}
     else:
         session = json.loads(meta_file.read_text(encoding="utf-8"))
-    args = [shutil.which("claude") or "claude", "-p", "--output-format", "json", "--bare", "--strict-mcp-config",
-            "--permission-mode", "dontAsk", "--settings", str(settings), "--setting-sources", "project,local",
+    # Regenerated on every run, so changes to the user's or the project's settings apply to cont too; holds no secrets
+    run_settings = sessions / f"{a.session}.settings.json"
+    run_settings.write_text(json.dumps(effective_settings(settings, read_dirs), indent=2), encoding="utf-8")
+    args = [shutil.which("claude") or "claude", "-p", "--output-format", "json",
+            "--permission-mode", "dontAsk", "--settings", str(run_settings), "--setting-sources", "project,local",
             "--model", session["model"], "--effort", session["effort"], "--append-system-prompt", config.get("system", ""),
             "--resume" if session["runs"] else "--session-id", session["session_id"]]
     for d in config["read_dirs"]:

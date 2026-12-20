@@ -20,7 +20,16 @@ python -I D:\subagents\subagent.py cont --project <name> --session <s> --prompt-
 ## What the script does on top of `claude -p`
 
 - **Key:** passes the API key to the child only, and drops other auth variables. So the child bills the key, not a claude.ai login.
-- **Restrictions:** runs with `--bare --strict-mcp-config --permission-mode dontAsk --settings projects\<name>.settings.json`. That means no hooks, plugins, MCP servers or auto-memory, and anything the settings don't allow is denied.
+- **Settings:** runs with `--permission-mode dontAsk --setting-sources project,local --settings sessions\<project>\<s>.settings.json`. The script writes that file on every run:
+  - your user settings' plugins, marketplaces and hooks, and their allow and deny rules
+  - the project's `projects\<name>.settings.json`, merged on top (its denies win over any allow)
+  - an `Edit`/`Write` deny for every `read_dirs` folder
+  - never your user `env` block, since it would bring back your own auth or gateway
+- **Same capabilities as a normal session:** hooks, plugins, skills, MCP servers and auto-memory load. Anything no rule allows is denied, because there is nobody to ask.
+- **Caveats:**
+  - If your user settings allow broad `Bash` or `Edit`, the subagent gets them too. Files outside its folder are then protected by the deny rules only, and a shell command can still write files. Keep the project's denies complete.
+  - MCP tools act on real accounts (Figma, Asana and so on). Tell readers not to use them unless the brief asks, and keep limited seats in mind.
+  - The child keeps its transcript and auto-memory under `~/.claude/projects/<slug of its cwd>/`. Delete that folder by exact name with the session's other files.
 - **Where it can write:** each session works in a folder it may write.
   - Builders, with `--write-root`, work in a scratch git worktree. The script checks that its name is `<repo>-sa-<x>` and that it belongs to a repo with a checkout in `read_dirs`.
   - Readers get an empty per-session folder.
@@ -49,7 +58,7 @@ python -I D:\subagents\subagent.py cont --project <name> --session <s> --prompt-
 5. **Land:** you take the diff into the real branch: commit, fold or PR, then push.
 6. **Clean up** right after each step finishes:
    - remove the junction first, then the worktree and the scratch branch
-   - delete that step's `sessions\<project>\<s>.*` files, the `<s>.cwd` folder and prompt files
+   - delete that step's `sessions\<project>\<s>.*` files, the `<s>.cwd` folder and prompt files, and the child's `~/.claude/projects/<cwd slug>` folder
 
 ## Adding a project
 
