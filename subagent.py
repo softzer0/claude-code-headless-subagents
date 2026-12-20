@@ -6,7 +6,8 @@ r"""Headless Claude Code (`claude -p`) subagents for any orchestrating agent. Se
                      [--json-schema FILE|JSON] [--isolation worktree --repo PATH [--base REF] | --write-root PATH]
                      [--permission-mode auto|default|acceptEdits|plan|dontAsk|bypassPermissions]
                      [--ask-parent | --parent-tools] [--ask-timeout SECONDS] [--no-parent-hooks] [--keep-worktree]
-                     [--on-done COMMAND] [--mcp-from DIR ...] [--no-mcp-from-repo] [--background]
+                     [--on-done COMMAND] [--mcp-from DIR ...] [--no-mcp-from-repo] [--env KEY=VALUE ...]
+                     [--cache-ttl 5m|1h] [--background]
   subagent.py cont   --project P --session S --prompt-file F [--background] [per-run overrides as for run]
   subagent.py status [--project P] [--session S]          subagent.py list [--project P]
   subagent.py wait   --project P --session S [--timeout SECONDS]      (exit 0 done, 1 error, 2 timeout, 3 pending)
@@ -17,10 +18,11 @@ r"""Headless Claude Code (`claude -p`) subagents for any orchestrating agent. Se
   subagent.py clean  --project P --session S [--keep-branch] [--force] [--transcripts]
   subagent.py agents [--project P] [--repo PATH]
 
-projects/P.json holds read_dirs, auth, system, defaults, links, models and env_passthrough_deny; projects/P.settings.json
-is a plain Claude Code settings file. Each run writes sessions/P/S.settings.json: the project file, Edit/Write denies for
-every read_dir and dependency link, and the auth (blanks for the user's auth and routing variables, the project's own
-non-secret values, and an apiKeyHelper that runs `subagent.py key`). Claude Code loads the user's, the working folder's
+projects/P.json holds read_dirs, auth, system, defaults, links, models, env_passthrough_deny and cache_ttl;
+projects/P.settings.json is a plain Claude Code settings file. Each run writes sessions/P/S.settings.json: the project
+file, Edit/Write denies for every read_dir and dependency link, the auth (blanks for the user's auth and routing
+variables, the project's own non-secret values, and an apiKeyHelper that runs `subagent.py key`), then the run's cache
+TTL variables and its --env values. Claude Code loads the user's, the working folder's
 and the local settings itself, as in a normal session. No secret is written to disk or argv.
 Where a session may write: by default in its working folder (--cwd), under the settings rules, and the read_dir holding
 that folder is writable too; with --isolation worktree or --write-root only in a scratch worktree (<repo>-sa-<x>); with
@@ -56,6 +58,12 @@ PROVIDER_VARS = {"bedrock": re.compile(r"^AWS_"), "vertex": re.compile(r"^(CLOUD
 # Blanked always: the process environment may set them even when no settings file does. ANTHROPIC_BASE_URL too, so no
 # settings file of a working folder can send the subagent's key to another host (a gateway sets its own).
 ALWAYS_BLANK = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Prompt cache TTL of the child's main conversation. CLAUDE_CODE_PROMPT_CACHE_TTL is the documented variable (it wins
+# over the promptCacheTtl setting); the older pair is set as well, for Claude Code versions without it.
+CACHE_TTLS = ("5m", "1h")
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+CACHE_SPLIT_KEYS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
 BIN_VAR = "SUBAGENT_CLAUDE_BIN"  # the Claude Code binary to run; wins over the project's claude_bin
 KEY_VAR = "SUBAGENT_AUTH_KEY"  # a key from an orchestrator variable, handed to `subagent.py key` in the child's env
 # Agent frontmatter passed on to Claude Code's --agents, which applies hooks and mcpServers to a main-thread agent
@@ -282,9 +290,36 @@ def user_env_names() -> list:
     return names
 
 
-def settings_env(config: dict, project_env: dict, user_names: list) -> dict:
+def cache_env(ttl) -> dict:
+    """The run settings' env for a prompt cache TTL ("5m" or "1h"); none leaves Claude Code's own default"""
+    if not ttl:
+        return {}
+    if ttl not in CACHE_TTLS:
+        die(f"cache_ttl must be one of {', '.join(CACHE_TTLS)}, not {ttl!r}")
+    return {"CLAUDE_CODE_PROMPT_CACHE_TTL": ttl, "ENABLE_PROMPT_CACHING_1H": "1" if ttl == "1h" else "",
+            "FORCE_PROMPT_CACHING_5M": "1" if ttl == "5m" else ""}
+
+
+def run_env(pairs, config: dict) -> dict:
+    """--env KEY=VALUE pairs. With the project's own auth, its auth and routing variables are refused: the run settings
+    blank or set them, and another value would send the run to another account or host."""
+    _, kind = auth_of(config)
+    env = {}
+    for pair in pairs or []:
+        name, sep, value = pair.partition("=")
+        if not sep or not ENV_NAME.match(name):
+            die("--env needs KEY=VALUE, with a variable name as KEY")
+        if kind != "inherit" and is_routing(name.upper() if WIN else name, kind):
+            die(f"--env {name}: an auth or routing variable, which the project's {kind} auth sets or blanks; "
+                f"changing it would break the run's auth. It is allowed only with auth type inherit.")
+        env[name] = value
+    return env
+
+
+def settings_env(config: dict, project_env: dict, user_names: list, cache_ttl=None, extra=None) -> dict:
     """The run settings' env: blanks for the user's auth and routing variables, then the project settings file's env,
-    the auth's own values and the project config's `env`. Other user variables are left alone, so they still apply."""
+    the auth's own values, the project config's `env`, the run's cache TTL and its --env. Other user variables are left
+    alone, so they still apply."""
     _, kind = auth_of(config)
     env = {}
     if kind != "inherit":
@@ -292,6 +327,8 @@ def settings_env(config: dict, project_env: dict, user_names: list) -> dict:
     env.update({k: str(v) for k, v in project_env.items()})
     env.update(auth_values(config))
     env.update({k: str(v) for k, v in (config.get("auth") or {}).get("env", {}).items()})  # plain overrides
+    env.update(cache_env(cache_ttl))
+    env.update(extra or {})
     return env
 
 
@@ -346,7 +383,8 @@ def resolve_model(config: dict, model: str) -> str:
     return {**MODELS, **config.get("models", {})}.get(model, model)
 
 
-def effective_settings(config: dict, extra_denies: list, user_names=None, mode="dontAsk", extra_allows=()) -> dict:
+def effective_settings(config: dict, extra_denies: list, user_names=None, mode="dontAsk", extra_allows=(),
+                       cache_ttl=None, extra_env=None) -> dict:
     """The run's --settings file: the project settings file, the read_dir and link denies, the permission mode
     (dontAsk unless the run asks its parent or the agent sets one), and the auth. Claude Code itself merges it with the
     user's, the working folder's and the local settings (--setting-sources user,project,local); a deny in any of them
@@ -360,7 +398,8 @@ def effective_settings(config: dict, extra_denies: list, user_names=None, mode="
     perms["defaultMode"] = mode
     run["permissions"] = perms
     _, kind = auth_of(config)
-    env = settings_env(config, project.get("env") or {}, user_env_names() if user_names is None else user_names)
+    env = settings_env(config, project.get("env") or {}, user_env_names() if user_names is None else user_names,
+                       cache_ttl, extra_env)
     if env:
         run["env"] = env
     if kind in HELPER_AUTH:
@@ -893,7 +932,11 @@ def read_inputs(a, config: dict) -> dict:
     config_mcp_folders(a, config)  # a missing --mcp-from folder ends the run now, too
     if config.get("mcp_servers") is not None and not isinstance(config["mcp_servers"], dict):
         die("mcp_servers in the project config must be a mapping of name to server, as in .mcp.json")
-    return {"prompt": prompt, "schema": schema, "claude": claude_bin(config)}
+    # Per run, like the other options: cont gets neither the previous run's --env nor its --cache-ttl
+    env = run_env(a.env, config)
+    ttl = a.cache_ttl or config.get("cache_ttl")
+    cache_env(ttl)
+    return {"prompt": prompt, "schema": schema, "claude": claude_bin(config), "env": env, "cache_ttl": ttl}
 
 
 def prepare(a, config: dict, meta: dict, sdir: Path, inputs: dict):
@@ -917,8 +960,11 @@ def prepare(a, config: dict, meta: dict, sdir: Path, inputs: dict):
     if parent["permissions"] and mode == "dontAsk":
         mode = "default"
     meta["permission_mode"] = mode
+    meta["cache_ttl"] = inputs["cache_ttl"]  # this run's; None is Claude Code's default
+    meta["run_env"] = sorted(inputs["env"])  # names only; the values are in the run settings file
     save_json(files["settings.json"], effective_settings(config, denies, mode=mode,
-                                                         extra_allows=PARENT_TOOLS if parent["tools"] else ()))
+                                                         extra_allows=PARENT_TOOLS if parent["tools"] else (),
+                                                         cache_ttl=inputs["cache_ttl"], extra_env=inputs["env"]))
     system = config.get("system", "")
     system = "\n".join(system) if isinstance(system, list) else system
     if parent["tools"]:
@@ -980,6 +1026,28 @@ def prepare(a, config: dict, meta: dict, sdir: Path, inputs: dict):
     if inputs["schema"] is not None:
         args += ["--json-schema", json.dumps(inputs["schema"], separators=(",", ":"))]
     meta["pending"] = {"args": args, "prompt_file": str(files["prompt.md"])}
+
+
+def usage_of(result: dict) -> dict:
+    """A result event's token counts, with the 5m/1h split of the cache writes when Claude Code reports it"""
+    u = result.get("usage") or {}
+    out = {k: u[k] for k in USAGE_KEYS if isinstance(u.get(k), int)}
+    split = u.get("cache_creation") or {}
+    out.update({k: split[k] for k in CACHE_SPLIT_KEYS if isinstance(split, dict) and isinstance(split.get(k), int)})
+    return out
+
+
+def usage_line(n: int, run: dict) -> str:
+    """One run's tokens for `status --session`"""
+    u = run.get("usage") or {}
+    ttl = f"cache TTL {run['cache_ttl']}" if run.get("cache_ttl") else "default cache TTL"
+    if not u:
+        return f"    run {n} ({ttl}): no token counts"
+    line = (f"    run {n} ({ttl}): {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out, "
+            f"{u.get('cache_read_input_tokens', 0):,} cache read, {u.get('cache_creation_input_tokens', 0):,} cache write")
+    if any(k in u for k in CACHE_SPLIT_KEYS):
+        line += f" (5m {u.get('ephemeral_5m_input_tokens', 0):,}, 1h {u.get('ephemeral_1h_input_tokens', 0):,})"
+    return line
 
 
 def execute(meta_file: Path, foreground: bool) -> int:
@@ -1051,11 +1119,15 @@ def execute(meta_file: Path, foreground: bool) -> int:
     else:
         meta["runs"].append({k: result.get(k) for k in ("subtype", "is_error", "num_turns", "duration_ms",
                                                        "total_cost_usd")})
+        usage = usage_of(result)
+        if usage:
+            meta["runs"][-1]["usage"] = usage
         text = result.get("result") or f"[{result.get('subtype')}]"
         if result.get("is_error"):
             text = f"[error: {result.get('subtype')}] {text}"
         if result.get("structured_output") is not None:
             save_json(sdir / f"{s}.out.json", result["structured_output"])
+    meta["runs"][-1]["cache_ttl"] = meta.get("cache_ttl")
     (sdir / f"{s}.out.md").write_text(text, encoding="utf-8")
     finalize(meta_file, meta, "error" if meta["runs"][-1].get("is_error") else "done", text)
     print(summary(meta), file=sys.stderr)
@@ -1707,6 +1779,11 @@ def cmd_status(a) -> int:
                   f"{meta.get('permission_mode')}")
         if a.session and (meta.get("mcp") or {}).get("servers"):  # names only; the definitions are never shown
             print(f"    MCP servers from folders: {', '.join(meta['mcp']['servers'])}")
+        if a.session:
+            for n, run in enumerate(meta.get("runs", []), 1):
+                print(usage_line(n, run))
+            if meta.get("run_env"):  # names only
+                print(f"    --env of the last run: {', '.join(meta['run_env'])}")
         sdir, s = f.parent, meta["name"]
         for r in pending_requests(sdir, s) if state_of(meta) in ACTIVE else []:
             print(describe_request(meta["project"], s, r))
@@ -1959,6 +2036,12 @@ def main():
         p.add_argument("--no-mcp-from-repo", action="store_true",
                        help="don't add the MCP servers of --repo's folder (worktree) or of the main checkout "
                             "(--write-root)")
+        p.add_argument("--env", action="append", metavar="KEY=VALUE",
+                       help="a variable in this run's settings env, over every other source (repeatable); non-secret "
+                            "values only, they are written to the session's settings file. Not kept for cont")
+        p.add_argument("--cache-ttl", choices=CACHE_TTLS,
+                       help="prompt cache TTL of the child's conversation; default: the project's cache_ttl, else "
+                            "Claude Code's own")
         p.add_argument("--background", action="store_true")
         if name == "run":
             p.add_argument("--agent")

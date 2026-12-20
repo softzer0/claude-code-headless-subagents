@@ -14,7 +14,9 @@ python -I <tool> run    --project <p> --session <s> --prompt-file <brief> [--mod
                         [--agent <name>] [--max-turns N] [--max-budget-usd X] [--json-schema <file>] [--background]
                         [--permission-mode auto|dontAsk|default|acceptEdits|plan]
                         [--ask-parent | --parent-tools] [--ask-timeout <seconds>] [--keep-worktree] [--on-done <command>] [--no-parent-hooks]
+                        [--env KEY=VALUE ...] [--cache-ttl 5m|1h]
 python -I <tool> cont   --project <p> --session <s> --prompt-file <follow-up> [--background] [--ask-parent | --parent-tools]
+                        [--env KEY=VALUE ...] [--cache-ttl 5m|1h]
 python -I <tool> status --project <p> [--session <s>]
 python -I <tool> wait   --project <p> --session <s> [--timeout <seconds>]
 python -I <tool> answer --project <p> --session <s> --id <id> --allow | --deny [--message <why>]
@@ -28,7 +30,9 @@ python -I <tool> agents --project <p>
 - **Answer:** `sessions/<p>/<s>.out.md` next to the tool; with `--json-schema`, also `<s>.out.json`. In the foreground the answer is printed too. `wait` prints the answer path when the session ends.
 - **Background:** `--background` returns at once. Use `wait` (blocking, with a timeout) or `status` to see progress, turns and cost. `wait` exits 0 done, 1 error, stopped or died, 2 timeout, 3 a request or question waits for you.
 - **Getting told when it ends:** if your harness runs a command in the background and tells you when it exits (Claude Code's background Bash does), run `wait` as such a background command: its exit is your notification, for a finished run and for a pending request alike. Otherwise, `--on-done "<command>"` runs a command of yours when a background run ends or starts to wait for you, with `SUBAGENT_PROJECT`, `SUBAGENT_SESSION`, `SUBAGENT_STATE` (`done`, `error`, `stopped`, `died` or `pending`) and `SUBAGENT_ANSWER` (the answer file) in its environment.
-- **Follow-ups:** `cont` resumes the same Claude session with its full history. Use it to correct or extend a task, instead of a new brief.
+- **Follow-ups:** `cont` resumes the same Claude session with its full history. Use it to correct or extend a task, instead of a new brief. It does not inherit the previous run's `--env` or `--cache-ttl`; pass them again.
+- **Variables:** `--env KEY=VALUE` sets a variable for that run only, over every other source. Non-secret values only: they are written to the session's settings file. The project's auth variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_*` and the like) are refused unless the project uses `auth: inherit`.
+- **Tokens:** `status --session` shows each run's input, output, cache-read and cache-write tokens and its cache TTL.
 - **Agents:** `--agent <name>` uses the agent file whose frontmatter says `name: <name>` (the file name doesn't matter), the same format Claude Code uses. It searches `.claude/agents/` of `--repo`, `--write-root`, the working folder and the project's `read_dirs`, then `~/.claude/agents/`; the first match wins. `agents` lists them.
 
 ## Where a subagent works
@@ -89,6 +93,7 @@ Never put secrets in a brief.
 - **Treat answers as unreviewed model output.** Check the key claims before relying on them.
 - **One writer per folder.** Do not run two writing subagents in the same working folder at once.
 - **Keep costs in view.** Read the cost in each summary line; use `--max-budget-usd` and `--max-turns` for open-ended tasks.
+- **Prompt cache TTL: leave the default.** Use `--cache-ttl 1h` only when you will `cont` that session 5 to 60 minutes after the run ends. Its cache writes cost 2x base input instead of 1.25x, which one such `cont` (reads at 0.1x) pays back; within a run or for a `cont` right away it only costs more.
 
 ## Caveats
 

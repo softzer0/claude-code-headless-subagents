@@ -73,9 +73,9 @@ The answer is printed (foreground) and always saved to `sessions/<project>/<sess
 
 | Command | What it does |
 |:--|:--|
-| `run` | Starts a new session. Options: `--prompt-file F` (or `-` for stdin), `--agent NAME`, `--model`, `--effort`, `--permission-mode`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--json-schema FILE\|JSON`, `--background`, `--ask-parent` or `--parent-tools`, `--ask-timeout SECONDS`, `--no-parent-hooks`, `--keep-worktree`, `--on-done COMMAND`, `--mcp-from DIR` (repeatable) and `--no-mcp-from-repo` (see [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder)), and one working-folder choice (below). |
-| `cont` | Sends a follow-up to an existing session (`claude --resume`). Takes the same per-run options, except the working-folder and agent ones. The options above apply to that run only; the project config gives their defaults. If the session's worktree was removed as unchanged, `cont` makes it again at the same path and branch. |
-| `status`, `list` | One line per session: state (`new` if it failed before starting, `starting`, `running`, `done`, `error`, `stopped`, `died`), model, agent, runs, turns, time, cost; for a running session, the live turn count and last tool; for a finished one, whether its worktree was kept (with the number of changed files and new commits) or removed. Below it: pending permission requests and questions with the command that answers each, and the message count with the last message. |
+| `run` | Starts a new session. Options: `--prompt-file F` (or `-` for stdin), `--agent NAME`, `--model`, `--effort`, `--permission-mode`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--json-schema FILE\|JSON`, `--background`, `--ask-parent` or `--parent-tools`, `--ask-timeout SECONDS`, `--no-parent-hooks`, `--keep-worktree`, `--on-done COMMAND`, `--mcp-from DIR` (repeatable) and `--no-mcp-from-repo` (see [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder)), `--env KEY=VALUE` (repeatable, see [Run variables](#run-variables---env)), `--cache-ttl 5m\|1h` (see [Prompt cache TTL](#prompt-cache-ttl)), and one working-folder choice (below). |
+| `cont` | Sends a follow-up to an existing session (`claude --resume`). Takes the same per-run options, except the working-folder and agent ones. The options above apply to that run only; the project config gives their defaults. `cont` does not inherit the previous run's `--env` or `--cache-ttl`: pass them again. If the session's worktree was removed as unchanged, `cont` makes it again at the same path and branch. |
+| `status`, `list` | One line per session: state (`new` if it failed before starting, `starting`, `running`, `done`, `error`, `stopped`, `died`), model, agent, runs, turns, time, cost; for a running session, the live turn count and last tool; for a finished one, whether its worktree was kept (with the number of changed files and new commits) or removed. Below it: pending permission requests and questions with the command that answers each, and the message count with the last message. With `--session`, also each run's tokens: input, output, cache reads and cache writes (split into 5m and 1h when Claude Code reports it), with the run's cache TTL, and the names of the last run's `--env` variables. |
 | `wait` | Blocks until the session finishes, then prints its summary and the answer path. Prints new messages from the child as they come. Exit code 0 done, 1 error, stopped or died, 2 timeout, 3 a permission request or question is pending (printed with the command that answers it; the session keeps running). |
 | `answer` | `--id ID --allow` or `--deny [--message M]`: answers a permission request. The message is the reason the child gets. |
 | `reply` | `--id ID --text T` (or `--text -` for stdin): answers a question the child asked with `ask_parent`. |
@@ -159,6 +159,28 @@ As in Claude Code, each child's transcript (`<session id>.jsonl`) and auto-memor
 
 By default the tool runs the `claude` on `PATH` (on Windows, the `claude.exe` behind an npm `claude.cmd`). To run the same version as your own sessions, for example the binary an IDE extension bundles, set `claude_bin` in the project config to its path, or `SUBAGENT_CLAUDE_BIN` in the environment (it wins over `claude_bin`). Each run writes the binary's path and `--version` to `<session>.log`, and `status --session` shows the last run's.
 
+### Run variables (`--env`)
+
+`--env KEY=VALUE` (repeatable) puts a variable into this run's settings `env`. It is applied last, so it wins over your user settings' `env`, the working folder's settings, the project settings file's `env`, the auth's own values, `auth.env` and `--cache-ttl`. An empty value (`--env KEY=`) sets the variable to an empty string.
+
+**Non-secret values only.** They are written to the session's settings file (`sessions/<project>/<session>.settings.json`). Secrets belong in the orchestrator's environment, which passes through (see [auth](#auth)).
+
+With any auth type except `inherit`, the auth and routing variables that the run settings blank or set are refused, with an error before anything is made: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CODE_USE_*` and the rest of the list under [auth](#auth), including another provider's variables. Another value there would send the run to another account or host. With `auth: inherit` they are allowed.
+
+`cont` does not inherit the previous run's `--env`. Pass the variables again for each run that needs them.
+
+### Prompt cache TTL
+
+`--cache-ttl 5m|1h` (or `cache_ttl` in the project config; the flag wins) sets how long Claude Code's prompt cache of the child's conversation lives. It sets `CLAUDE_CODE_PROMPT_CACHE_TTL` (the main conversation's TTL in Claude Code, over its `promptCacheTtl` setting) and, for older versions, `ENABLE_PROMPT_CACHING_1H=1` with `FORCE_PROMPT_CACHING_5M=""` for `1h`, or `FORCE_PROMPT_CACHING_5M=1` with `ENABLE_PROMPT_CACHING_1H=""` for `5m`. Without it, Claude Code chooses: 1 hour on a Claude subscription within its usage limits, 5 minutes on an API key, Bedrock, Vertex or Foundry. A subscription in overage gets 5 minutes even with `1h`. `ENABLE_PROMPT_CACHING_1H=1` also gives the child's own subagents and helper requests the 1-hour TTL; set `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` with `--env` to choose otherwise for them.
+
+What it costs, per token and relative to the model's base input price: a 5-minute cache write costs 1.25x, a 1-hour write 2x, and a cache read 0.1x. Every request reads the cache and refreshes its lifetime.
+
+- **Within a run** the requests are usually seconds apart, so the 5-minute cache stays warm and `1h` only makes the writes dearer. A single tool call that runs longer than 5 minutes (a long test suite) is the exception.
+- **A `cont` 5 to 60 minutes after the run's last turn** reads the whole conversation from a 1-hour cache at 0.1x; with 5 minutes it writes it again at 1.25x. One such `cont` roughly pays for the dearer writes.
+- **A `cont` within 5 minutes, after an hour, or never:** `1h` doesn't pay.
+
+`status --session` shows each run's cache reads and writes, split into 5m and 1h, so you can check the TTL took effect. `cont` does not inherit `--cache-ttl`; the cache written by the earlier run keeps the TTL it was written with.
+
 ## Configuration
 
 ### `projects/<name>.json`
@@ -186,6 +208,7 @@ By default the tool runs the `claude` on `PATH` (on Windows, the `claude.exe` be
 | `mcp_from` | Folders whose `local` and `project` scope MCP servers every run gets, as `--mcp-from` does. See [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder). |
 | `mcp_servers` | MCP servers every run gets, a mapping of name to server in `.mcp.json` format; they win over folder servers of the same name. The project config is a plain file, so prefer servers that need no token in their definition. |
 | `mcp_from_repo` | `false`: don't add the servers of `--repo` (worktree) or of the main checkout (`--write-root`), as `--no-mcp-from-repo`. Default `true`. |
+| `cache_ttl` | `"5m"` or `"1h"`: the runs' prompt cache TTL, as `--cache-ttl` (which wins). Default: Claude Code's own. See [Prompt cache TTL](#prompt-cache-ttl). |
 | `claude_bin` | Path (or command name) of the Claude Code binary to run. Default: `claude` on `PATH`. The environment variable `SUBAGENT_CLAUDE_BIN` wins over it. |
 
 ### `auth`
@@ -207,7 +230,7 @@ Every type also takes `env`, a map of plain, non-secret overrides applied last i
 - every auth or routing variable that your `~/.claude/settings.json` (and `~/.claude/settings.local.json`, if present) sets in `env`. These are `ANTHROPIC_API_KEY`, `_AUTH_TOKEN`, `_BASE_URL`, `_MODEL`, `_DEFAULT_*_MODEL`, `_SMALL_FAST_MODEL*`, `_CUSTOM_HEADERS`, `ANTHROPIC_BEDROCK_*`, `_VERTEX_*` and `_FOUNDRY_*`, plus `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*_AUTH`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`. Another provider's variables count too: `AWS_*` unless the type is `bedrock`; `CLOUD_ML_REGION`, `GOOGLE_*` and `VERTEX_REGION_*` unless it is `vertex`. Only the names are read from your settings, never the values;
 - always `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`, which a process environment or a working folder's settings could set (a gateway then sets its own URL).
 
-Then come the project settings file's `env`, the auth's own non-secret values and `auth.env`. Every other variable in your settings' `env` is left alone and applies as in your own sessions.
+Then come the project settings file's `env`, the auth's own non-secret values, `auth.env`, the run's [cache TTL](#prompt-cache-ttl) variables and last its [`--env`](#run-variables---env). Every other variable in your settings' `env` is left alone and applies as in your own sessions.
 
 **The key never touches disk.** For `api_key`, `api_key_env` and `gateway`, the run settings hold `"apiKeyHelper": "<python> -I <path>/subagent.py key --project <name>"` and no key. Claude Code runs that command when it needs the key; `key` reads the key file or variable and prints the key to Claude Code alone. Claude Code's settings docs say a helper's value is sent as both `X-Api-Key` and `Authorization: Bearer`, so the same mechanism carries a gateway token. A key from a variable (`key_env`, `var`, `token_env`) reaches the helper as `SUBAGENT_AUTH_KEY` in the child's environment, so commands the subagent runs can see it. A `key_file` keeps it out of the environment. The older `token_as` field is ignored.
 
@@ -231,7 +254,8 @@ For each run the tool writes `sessions/<project>/<session>.settings.json` from:
 1. the project settings file,
 2. Edit/Write/NotebookEdit denies for `read_dirs` and dependency links, and `defaultMode`: the run's [permission mode](#permission-modes),
 3. with `--ask-parent` or `--parent-tools`, allows for `mcp__subagent_parent__ask_parent` and `mcp__subagent_parent__notify_parent`,
-4. the auth: `env` blanks and values, and `apiKeyHelper` (see [auth](#auth)). The file never holds a secret.
+4. the auth: `env` blanks and values, and `apiKeyHelper` (see [auth](#auth)),
+5. the run's cache TTL variables and `--env` values, in that order. The file never holds a secret, as long as `--env` carries none.
 
 It runs `claude -p --permission-mode <mode> --setting-sources user,project,local --settings <that file>`, plus `--permission-prompts none` in a mode that could prompt (with `--ask-parent` instead: no `--permission-mode`, the settings' `default` applies, plus `--mcp-config` and `--permission-prompt-tool`). Claude Code therefore loads your user settings, `CLAUDE.md`, skills, agents, MCP servers, plugins, hooks, permissions and `env` itself, and the working folder's `.claude/settings.json` and `.claude/settings.local.json`, exactly as in a normal session. It merges all of these with the run settings, which take precedence. A deny in any source wins over allows. `ask` rules still beat a broader allow, and with nobody there to ask, Claude Code denies them. For example, `allow: Bash(git:*)` with `ask: Bash(git push:*)` lets a subagent run `git status` but not `git push`. With `--ask-parent`, `ask` rules go to the orchestrator instead.
 
@@ -274,13 +298,14 @@ The frontmatter parser reads a small YAML subset: mappings and lists nested by s
 - **Parent hooks and `on_done` run as you**, outside any permission rules, like any hook in your settings.
 - **MCP tools act on real accounts.** Subagents get your MCP servers, and the servers of the folders above. Tell them in the brief which ones they may use.
 - **Folder servers' tokens are on disk while a run goes.** The session's `subagent-mcp-*.json` in your temp folder holds copies of their definitions, owner-only, until the run ends (see [MCP servers tied to a folder](#mcp-servers-tied-to-a-folder)). A foreground run killed hard leaves it until `status`, `wait` or `clean` sees the session.
+- **`--env` values are on disk.** They go into the session's settings file in `sessions/`, so pass only non-secret values with it.
 - **Invalid settings are ignored silently** by `claude -p`. Check that your settings files are valid JSON with valid rules.
 - **Transcripts stay on disk.** Each child's transcript and auto-memory stay under `~/.claude/projects/` (see [Transcripts](#transcripts)) until you remove them with `clean --transcripts`.
 - **Treat answers as unreviewed model output.** Verify the key claims, and keep commits, pushes and deploys with the orchestrator or a person.
 
 ## Tests
 
-`python -I tests/test_subagent.py` runs offline checks with a fake `claude` on `PATH`: the MCP server's protocol, the inbox round trip and timeouts, `wait`'s exit codes, parent hook payloads and matchers, the frontmatter parser, worktree auto-clean, `stop`, `on_done`, and the collection, merge and removal of folder MCP servers (with a fake `.claude.json`). They use a temporary folder and their own `CLAUDE_CONFIG_DIR`, and bill nothing.
+`python -I tests/test_subagent.py` runs offline checks with a fake `claude` on `PATH`: the MCP server's protocol, the inbox round trip and timeouts, `wait`'s exit codes, parent hook payloads and matchers, the frontmatter parser, worktree auto-clean, `stop`, `on_done`, the collection, merge and removal of folder MCP servers (with a fake `.claude.json`), `--env` precedence and refused auth variables, the cache TTL variables, and the token counts recorded per run. They use a temporary folder and their own `CLAUDE_CONFIG_DIR`, and bill nothing.
 
 ## License
 

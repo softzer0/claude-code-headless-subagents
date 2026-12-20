@@ -61,8 +61,13 @@ if server:
 if "WRITE" in prompt:
     Path("new-file.txt").write_text("x")
 print(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}}))
-print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 5,
-                  "total_cost_usd": 0, "result": "ANSWER " + text}))
+result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "duration_ms": 5,
+          "total_cost_usd": 0, "result": "ANSWER " + text}
+if "USAGE" in prompt:  # the token counts of a real result event
+    result["usage"] = {"input_tokens": 12, "output_tokens": 345, "cache_read_input_tokens": 6789,
+                       "cache_creation_input_tokens": 1500, "service_tier": "standard",
+                       "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1500}}
+print(json.dumps(result))
 '''
 
 DUMP = r'''
@@ -735,6 +740,143 @@ class McpFolders(Base):
         other.write_text("{}")
         self.m.drop_mcp_file({"mcp_file": str(other)})
         self.assertTrue(other.exists())
+
+
+class EnvAndCache(Base):
+    """--env, --cache-ttl / cache_ttl and the token counts recorded per run"""
+
+    def brief(self, text="USAGE"):
+        f = self.tmp / "brief-env.md"
+        f.write_text(text)
+        return str(f)
+
+    def refused(self, fn, *args) -> str:
+        with self.assertRaises(SystemExit) as cm:
+            fn(*args)
+        return str(cm.exception)
+
+    def test_precedence(self):
+        config = {"_name": "t", "auth": {"type": "gateway", "base_url": "https://gw.example",
+                                         "env": {"A": "auth", "B": "auth", "C": "auth"}}}
+        project_env = {"A": "proj", "B": "proj", "C": "proj", "D": "proj", "E": "proj"}
+        env = self.m.settings_env(config, project_env, ["ANTHROPIC_MODEL", "OTHER"], "1h",
+                                  {"B": "run", "D": "run", "ENABLE_PROMPT_CACHING_1H": "0"})
+        self.assertEqual((env["A"], env["B"], env["C"], env["D"], env["E"]), ("auth", "run", "auth", "run", "proj"))
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://gw.example")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "")  # the user's routing variable, blanked
+        self.assertNotIn("OTHER", env)  # other user variables are left to the user's settings
+        self.assertEqual(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h")
+        self.assertEqual(env["FORCE_PROMPT_CACHING_5M"], "")
+        self.assertEqual(env["ENABLE_PROMPT_CACHING_1H"], "0")  # --env beats --cache-ttl
+        # --env over the project settings file's env and the auth's own values, through the settings file
+        (self.home / "projects" / "envp.settings.json").write_text(json.dumps({"env": {"P": "proj"}}))
+        self.addCleanup((self.home / "projects" / "envp.settings.json").unlink)
+        cfg = {"_name": "envp", "auth": {"type": "inherit", "env": {"P": "auth"}}}
+        run = self.m.effective_settings(cfg, [], user_names=[], extra_env={"P": "run", "ANTHROPIC_BASE_URL": "x"})
+        self.assertEqual(run["env"], {"P": "run", "ANTHROPIC_BASE_URL": "x"})
+
+    def test_refused_auth_keys(self):
+        gateway = {"auth": {"type": "gateway", "base_url": "https://gw.example"}}
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+                     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_REGION"):
+            msg = self.refused(self.m.run_env, [f"{name}=x"], gateway)
+            self.assertIn(f"--env {name}", msg)
+            self.assertIn("inherit", msg)
+            self.assertNotIn("=x", msg)
+        if os.name == "nt":  # Windows variable names ignore case
+            self.refused(self.m.run_env, ["anthropic_base_url=x"], gateway)
+        bedrock = {"auth": {"type": "bedrock"}}
+        self.assertEqual(self.m.run_env(["AWS_REGION=eu-west-1"], bedrock), {"AWS_REGION": "eu-west-1"})
+        self.refused(self.m.run_env, ["CLAUDE_CODE_USE_VERTEX=1"], bedrock)
+        inherit = {"auth": {"type": "inherit"}}
+        self.assertEqual(self.m.run_env(["ANTHROPIC_BASE_URL=https://x", "CLAUDE_CODE_USE_BEDROCK=1"], inherit),
+                         {"ANTHROPIC_BASE_URL": "https://x", "CLAUDE_CODE_USE_BEDROCK": "1"})
+        self.assertEqual(self.m.run_env(["A=b=c", "EMPTY="], gateway), {"A": "b=c", "EMPTY": ""})
+        for bad in ("NOVALUE", "1X=y", "=y", "A B=c"):
+            self.assertIn("KEY=VALUE", self.refused(self.m.run_env, [bad], gateway))
+
+    def test_cache_env(self):
+        self.assertEqual(self.m.cache_env(None), {})
+        self.assertEqual(self.m.cache_env("1h"), {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h", "ENABLE_PROMPT_CACHING_1H": "1",
+                                                  "FORCE_PROMPT_CACHING_5M": ""})
+        self.assertEqual(self.m.cache_env("5m"), {"CLAUDE_CODE_PROMPT_CACHE_TTL": "5m", "ENABLE_PROMPT_CACHING_1H": "",
+                                                  "FORCE_PROMPT_CACHING_5M": "1"})
+        self.assertIn("cache_ttl", self.refused(self.m.cache_env, "2h"))
+
+    def test_usage_of(self):
+        full = {"usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3,
+                          "cache_creation_input_tokens": 4, "service_tier": "standard",
+                          "cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 3}}}
+        self.assertEqual(self.m.usage_of(full), {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3,
+                                                 "cache_creation_input_tokens": 4, "ephemeral_5m_input_tokens": 1,
+                                                 "ephemeral_1h_input_tokens": 3})
+        self.assertEqual(self.m.usage_of({"usage": {"input_tokens": 5}}), {"input_tokens": 5})
+        self.assertEqual(self.m.usage_of({}), {})
+        self.assertEqual(self.m.usage_of({"usage": {"cache_creation": None}}), {})
+        line = self.m.usage_line(2, {"cache_ttl": "1h", "usage": self.m.usage_of(full)})
+        self.assertIn("run 2 (cache TTL 1h)", line)
+        self.assertIn("(5m 1, 1h 3)", line)
+        self.assertIn("no token counts", self.m.usage_line(1, {"cache_ttl": None}))
+
+    def test_end_to_end(self):
+        sdir = self.home / "sessions" / "t"
+        user = self.cfg / "settings.json"  # the user's settings set the same variable; the run settings win
+        user.write_text(json.dumps({"env": {"FOO": "user"}}))
+        self.addCleanup(user.unlink)
+        self.cli("run", "--project", "t", "--session", "c1", "--readonly", "--no-parent-hooks", "--cache-ttl", "1h",
+                 "--env", "FOO=run", "--env", "BAR=", "--prompt-file", self.brief(), check=0)
+        env = json.loads((sdir / "c1.settings.json").read_text())["env"]
+        self.assertEqual((env["FOO"], env["BAR"]), ("run", ""))
+        self.assertEqual(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h")
+        self.assertEqual(env["ENABLE_PROMPT_CACHING_1H"], "1")
+        run = json.loads((sdir / "c1.json").read_text())["runs"][-1]
+        self.assertEqual(run["cache_ttl"], "1h")
+        self.assertEqual(run["usage"], {"input_tokens": 12, "output_tokens": 345, "cache_read_input_tokens": 6789,
+                                        "cache_creation_input_tokens": 1500, "ephemeral_5m_input_tokens": 0,
+                                        "ephemeral_1h_input_tokens": 1500})
+        st = self.cli("status", "--project", "t", "--session", "c1", check=0).stdout
+        self.assertIn("run 1 (cache TTL 1h): 12 in, 345 out, 6,789 cache read, 1,500 cache write (5m 0, 1h 1,500)", st)
+        self.assertIn("--env of the last run: BAR, FOO", st)
+        # cont keeps neither --env nor --cache-ttl
+        self.cli("cont", "--project", "t", "--session", "c1", "--no-parent-hooks", "--prompt-file", self.brief("x"),
+                 check=0)
+        env = json.loads((sdir / "c1.settings.json").read_text()).get("env", {})
+        self.assertNotIn("FOO", env)
+        self.assertNotIn("CLAUDE_CODE_PROMPT_CACHE_TTL", env)
+        meta = json.loads((sdir / "c1.json").read_text())
+        self.assertEqual([r["cache_ttl"] for r in meta["runs"]], ["1h", None])
+        self.assertNotIn("usage", meta["runs"][-1])
+        st = self.cli("status", "--project", "t", "--session", "c1", check=0).stdout
+        self.assertIn("run 2 (default cache TTL): no token counts", st)
+        self.assertNotIn("--env of the last run", st)
+        self.cli("clean", "--project", "t", "--session", "c1", check=0)
+
+    def test_project_cache_ttl_and_refusals(self):
+        sdir = self.home / "sessions"
+        cfg = json.loads((self.home / "projects" / "t.json").read_text())
+        for name, extra in (("ttl5", {"cache_ttl": "5m"}), ("ttlbad", {"cache_ttl": "2h"}),
+                            ("bedr", {"auth": {"type": "bedrock"}})):
+            (self.home / "projects" / f"{name}.json").write_text(json.dumps({**cfg, **extra}))
+            self.addCleanup((self.home / "projects" / f"{name}.json").unlink)
+        self.cli("run", "--project", "ttl5", "--session", "c2", "--readonly", "--no-parent-hooks",
+                 "--prompt-file", self.brief(), check=0)
+        env = json.loads((sdir / "ttl5" / "c2.settings.json").read_text())["env"]
+        self.assertEqual((env["CLAUDE_CODE_PROMPT_CACHE_TTL"], env["FORCE_PROMPT_CACHING_5M"]), ("5m", "1"))
+        self.cli("cont", "--project", "ttl5", "--session", "c2", "--cache-ttl", "1h", "--no-parent-hooks",
+                 "--prompt-file", self.brief(), check=0)  # the flag over the project's
+        env = json.loads((sdir / "ttl5" / "c2.settings.json").read_text())["env"]
+        self.assertEqual(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h")
+        self.cli("clean", "--project", "ttl5", "--session", "c2", check=0)
+        r = self.cli("run", "--project", "ttlbad", "--session", "c3", "--readonly", "--prompt-file", self.brief(), check=1)
+        self.assertIn("cache_ttl must be one of", r.stderr)
+        r = self.cli("run", "--project", "t", "--session", "c4", "--readonly", "--cache-ttl", "2h",
+                     "--prompt-file", self.brief(), check=2)  # argparse
+        r = self.cli("run", "--project", "bedr", "--session", "c5", "--readonly", "--env", "ANTHROPIC_API_KEY=sk-x",
+                     "--prompt-file", self.brief(), check=1)
+        self.assertIn("auth or routing variable", r.stderr)
+        self.assertNotIn("sk-x", r.stderr)
+        for project, s in (("ttlbad", "c3"), ("t", "c4"), ("bedr", "c5")):  # refused before anything was made
+            self.assertFalse((sdir / project / f"{s}.json").exists())
 
 
 if __name__ == "__main__":
