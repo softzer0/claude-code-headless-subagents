@@ -1,0 +1,10 @@
+{
+  "roots": ["D:\\subagents"],
+  "deny": [],
+  "key_file": "D:\\opscrew\\.env.e2e",
+  "system": "You are a careful engineer working on D:\\subagents: a small Python tool (subagent.py) that runs Claude subagents over the Anthropic Messages API with saved sessions and sandboxed file tools, plus its doc SUBAGENTS.md and per-project JSON configs in projects/. Keep it one dependency-light script (stdlib + anthropic), Python 3.11+, readable, with comments only where they add something. Answer from the files; keep the final report short: changed files with one line each, check results, anything undone. No code dumps.",
+  "checks": {
+    "compile": {"description": "Byte-compile subagent.py (syntax check). Returns output and exit code.", "cmd": ["python", "-I", "-m", "py_compile", "subagent.py"], "timeout": 60, "tail": 40},
+    "selftest": {"description": "Run selftest.py (offline guard and config tests, no API calls). Returns the last 80 lines and exit code.", "cmd": ["python", "-I", "-W", "error", "selftest.py"], "timeout": 300, "tail": 80}
+  }
+}
