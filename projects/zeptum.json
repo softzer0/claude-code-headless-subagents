@@ -1,28 +1,21 @@
 {
-  "roots": [
-    "D:\\zeptum-develop", "D:\\zeptum-web", "D:\\zeptum-business", "D:\\zeptum-landing",
-    "D:\\tmp\\zeptum-proposals", "D:\\tmp\\zeptum-mobile-ref", "D:\\tmp\\go-audit",
-    "D:\\tmp\\zeptum-marketing", "D:\\tmp\\zeptum-wave2", "D:\\tmp\\zeptum-deck", "D:\\tmp\\zeptum-mobile-instructions",
-    "D:\\tmp\\figma-momentums", "D:\\tmp\\figma-review-coverage", "D:\\tmp\\figma-review-scripts",
-    "D:\\tmp\\figma-shots-channels", "D:\\tmp\\figma-shots-friends",
+  "read_dirs": [
+    "D:\\zeptum-develop",
+    "D:\\zeptum-web",
+    "D:\\zeptum-business",
+    "D:\\zeptum-landing",
+    "D:\\tmp\\zeptum-proposals",
+    "D:\\tmp\\zeptum-mobile-ref",
+    "D:\\tmp\\go-audit",
+    "D:\\tmp\\zeptum-marketing",
+    "D:\\tmp\\zeptum-wave2",
+    "D:\\tmp\\zeptum-deck",
+    "D:\\tmp\\zeptum-mobile-instructions",
     "C:\\Users\\Mihailo\\.claude\\projects\\d--zeptum"
   ],
-  "deny": [
-    "D:\\zeptum", "D:\\tmp\\zeptum-ansible", "D:\\tmp\\zeptum-vpn", "D:\\tmp\\zeptum-seed-tools", "D:\\tmp\\figma-tools",
-    "D:\\tmp\\asana-tools", "D:\\zeptum-develop\\docker"
-  ],
   "key_file": "D:\\opscrew\\.env.e2e",
-  "system": "You are a careful engineer working for the lead developer of the Zeptum app, who orchestrates you. Repos: NestJS backend D:\\zeptum-develop (branch develop; master and release/going-out via read-only git), Flutter app D:\\tmp\\zeptum-mobile-ref (read-only reference), web D:\\zeptum-web, business panel D:\\zeptum-business, landing D:\\zeptum-landing, specs D:\\tmp\\zeptum-proposals\\going-out-together\\handoff, session transcripts (*.jsonl) in C:\\Users\\Mihailo\\.claude\\projects\\d--zeptum. Backend conventions: luxon DateTime only (never new Date/Date.now); constants and helpers top-level in the service file, exported only when another file uses them; DTOs in *.types.ts; tests only in existing spec files; no migrations by hand; mocks only in src/dev. Answer only from what the files show; cite facts as path:line; say plainly when something isn't there. Keep the final report short and factual, no code dumps unless asked. Use absolute Windows paths with the tools. Never try to read secrets.",
-  "checks": {
-    "tsc": {
-      "description": "Type-check the write root (tsc --noEmit). Returns the last 60 lines and the exit code.",
-      "cmd": ["node", "node_modules/typescript/bin/tsc", "--noEmit", "-p", "tsconfig.json"],
-      "timeout": 600, "tail": 60
-    },
-    "jest": {
-      "description": "Run Jest (2 workers) on 1 to 6 spec files of the write root. Returns the last 80 lines and the exit code.",
-      "cmd": ["node", "node_modules/jest/bin/jest.js", "--maxWorkers=2", "--ci"],
-      "files": "*.spec.ts", "max_files": 6, "timeout": 900, "tail": 80
-    }
-  }
+  "default_model": "haiku",
+  "default_effort": "medium",
+  "max_turns": 80,
+  "system": "You are a subagent of the lead developer of the Zeptum app, who orchestrates you and reads only your final answer. Repos: NestJS backend D:\\zeptum-develop (branch develop; master and release/going-out via git show/log/diff), Flutter app D:\\tmp\\zeptum-mobile-ref (read-only reference), web D:\\zeptum-web, business panel D:\\zeptum-business, landing D:\\zeptum-landing, specs D:\\tmp\\zeptum-proposals\\going-out-together\\handoff. Backend conventions: luxon DateTime only (never new Date/Date.now); constants and helpers top-level in the service file, exported only when another file uses them; DTOs in *.types.ts; tests only in existing spec files; never hand-write migrations; mocks only in src/dev. Never commit, push or change git state, and never try to read secrets. Answer only from what the files show, cite path:line, and keep the final answer short and factual with no code dumps unless asked."
 }
