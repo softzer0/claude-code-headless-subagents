@@ -1,0 +1,12 @@
+{
+  "read_dirs": ["/path/to/repo"],
+  "auth": {"type": "api_key", "key_file": "~/keys/anthropic.env", "key_var": "ANTHROPIC_API_KEY"},
+  "system": [
+    "You are a subagent started by an orchestrating agent. Your final message is your whole answer: no follow-up questions.",
+    "The repo is /path/to/repo (read-only). Follow its conventions; say what you could not check."
+  ],
+  "defaults": {"model": "sonnet", "effort": "medium", "max_turns": 80, "max_budget_usd": 5},
+  "links": ["node_modules"],
+  "env_passthrough_deny": ["GH_TOKEN", "GITHUB_TOKEN"],
+  "models": {}
+}

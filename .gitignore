@@ -1,4 +1,8 @@
+projects/*
+!projects/example.json
+!projects/example.settings.json
 sessions/
 __pycache__/
-tmp/
+*.pyc
 *.log
+tmp/

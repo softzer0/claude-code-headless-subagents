@@ -1,0 +1,24 @@
+{
+  "_comment": "Add the project's checks to allow, for example Bash(npm test:*), Bash(npx tsc:*), Bash(pytest:*), Bash(go test:*). Keys starting with _ are dropped.",
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "Read", "Grep", "Glob",
+      "Edit(./**)", "Write(./**)",
+      "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git blame:*)",
+      "Bash(git grep:*)", "Bash(git ls-files:*)", "Bash(git rev-parse:*)", "Bash(git branch --list:*)",
+      "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)"
+    ],
+    "deny": [
+      "Read(**/.env)", "Read(**/.env.*)", "Read(**/*.env)", "Read(**/*.pem)", "Read(**/*.key)", "Read(**/*.ppk)",
+      "Read(**/*.p12)", "Read(**/*.pfx)", "Read(**/id_rsa*)", "Read(**/id_ed25519*)", "Read(**/credentials*)",
+      "Read(**/.npmrc)", "Read(**/.pypirc)", "Read(**/.netrc)", "Read(**/*secret*)", "Read(~/.aws/**)", "Read(~/.ssh/**)",
+      "Edit(./.git/**)", "Write(./.git/**)", "Edit(./node_modules/**)", "Write(./node_modules/**)",
+      "Bash(git commit:*)", "Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git reset:*)",
+      "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(git restore:*)", "Bash(git stash:*)", "Bash(git cherry-pick:*)",
+      "Bash(git worktree:*)", "Bash(git clean:*)", "Bash(git config:*)", "Bash(git remote:*)", "Bash(git tag:*)",
+      "Bash(rm:*)", "Bash(curl:*)", "Bash(wget:*)",
+      "WebFetch", "WebSearch"
+    ]
+  }
+}
